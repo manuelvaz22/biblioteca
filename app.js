@@ -1,0 +1,1542 @@
+'use strict';
+
+/* =========================================================
+   Mi Biblioteca — lógica de la app
+   Dos secciones: libros y manga (por series con tomos).
+   Datos guardados en localStorage (solo en este dispositivo).
+   ========================================================= */
+
+// ⚠️ Sube este número (y VERSION en sw.js) cada vez que publiques cambios
+const APP_VERSION = 'v7';
+
+const STORAGE_KEY = 'biblioteca.v1';          // ¡No cambiar nunca! Aquí están tus datos
+const SECTION_KEY = 'biblioteca.section';
+const AUTO_BACKUP_KEY = 'biblioteca.autoBackups';
+const LAST_VERSION_KEY = 'biblioteca.lastVersion';
+const MAX_AUTO_BACKUPS = 3;
+const MONTHS = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
+const MIN_SESSION_MS = 10 * 1000; // sesiones de menos de 10 s se descartan
+const DEFAULT_REMINDER = { enabled: true, time: '21:00' };
+
+const SECTIONS = {
+  books: {
+    title: 'Mi Biblioteca',
+    themeColor: '#1f3a2e',
+    status: { pending: 'Pendiente', reading: 'Leyendo', read: 'Leído', abandoned: 'Abandonado', wish: 'Deseado' },
+    chips: { reading: 'Leyendo', pending: 'Pendientes', read: 'Leídos', abandoned: 'Abandonados', wish: '🎁 Deseos' },
+    search: 'Buscar por título o autor',
+    empty: 'Tu estantería está vacía.<br>Pulsa <b>Añadir</b> para escanear tu primer libro.',
+    scanHint: 'Apunta la cámara al código ISBN de la contraportada.',
+    unit: 'libros',
+  },
+  manga: {
+    title: 'Mi Manga',
+    themeColor: '#b3262d',
+    status: { pending: 'Pendiente', reading: 'En curso', read: 'Completada', abandoned: 'Abandonada', wish: 'Deseada' },
+    chips: { reading: 'En curso', pending: 'Pendientes', read: 'Completadas', abandoned: 'Abandonadas', wish: '🎁 Deseos' },
+    search: 'Buscar serie o autor',
+    empty: 'Aún no tienes manga.<br>Pulsa <b>Añadir</b> y escanea cualquier tomo.',
+    scanHint: 'Escanea el código de cualquier tomo: se añadirá a su serie.',
+    unit: 'tomos',
+  },
+};
+// Estados que se eligen en la ficha ("wish" = lista de deseos, se gestiona aparte)
+const MAIN_STATUSES = ['pending', 'reading', 'read', 'abandoned'];
+
+/* ---------------- Estado y almacenamiento ---------------- */
+
+let state = load();
+const ui = {
+  section: localStorage.getItem(SECTION_KEY) === 'manga' ? 'manga' : 'books',
+  view: 'library',
+  filter: 'all',
+  query: '',
+  statsYear: new Date().getFullYear(),
+  openBookId: null,
+  volEdit: false,
+  volAddOpen: false,
+  popVol: null,   // tomo recién marcado (para animarlo)
+  popStar: null,  // estrella recién pulsada
+  closeTimer: null,
+  quoteOpen: false,
+  quoteDraft: '',
+};
+
+function emptyState() {
+  return { version: 2, books: [], goals: { books: {}, manga: {} }, activeTimer: null, reminder: { ...DEFAULT_REMINDER } };
+}
+
+// Adapta datos de versiones anteriores al formato actual
+function migrate(data) {
+  const s = { ...emptyState(), ...data };
+  s.books = (s.books || []).map((b) => {
+    const item = { section: 'books', quotes: [], ...b };
+    // v6: los tomos pueden ser deseados (owned: false); los antiguos ya eran tuyos
+    if (Array.isArray(item.volumes)) item.volumes = item.volumes.map((v) => ({ owned: true, ...v }));
+    return item;
+  });
+  const g = s.goals || {};
+  if (!g.books && !g.manga) s.goals = { books: g, manga: {} }; // antes: { 2026: 12 }
+  else s.goals = { books: g.books || {}, manga: g.manga || {} };
+  s.reminder = { ...DEFAULT_REMINDER, ...(data.reminder || {}) };
+  s.version = 2;
+  return s;
+}
+
+// Guarda una copia de los datos tal cual están (se conservan las 3 más recientes)
+function addAutoBackup(raw, reason) {
+  if (!raw) return;
+  let list = [];
+  try { list = JSON.parse(localStorage.getItem(AUTO_BACKUP_KEY) || '[]'); } catch (e) { list = []; }
+  list.unshift({ at: Date.now(), reason, data: raw });
+  list = list.slice(0, MAX_AUTO_BACKUPS);
+  while (list.length) {
+    try { localStorage.setItem(AUTO_BACKUP_KEY, JSON.stringify(list)); return; } catch (e) { list.pop(); } // sin espacio: guarda menos copias
+  }
+}
+
+function getAutoBackups() {
+  try { return JSON.parse(localStorage.getItem(AUTO_BACKUP_KEY) || '[]'); } catch (e) { return []; }
+}
+
+function load() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    // Primera vez que se abre una versión nueva: copia de seguridad ANTES de adaptar los datos
+    const lastVersion = localStorage.getItem(LAST_VERSION_KEY);
+    if (lastVersion !== APP_VERSION) {
+      addAutoBackup(raw, lastVersion ? `Antes de actualizar de ${lastVersion} a ${APP_VERSION}` : `Antes de actualizar a ${APP_VERSION}`);
+      localStorage.setItem(LAST_VERSION_KEY, APP_VERSION);
+    }
+    return raw ? migrate(JSON.parse(raw)) : emptyState();
+  } catch (e) {
+    console.error('No se pudo leer la biblioteca', e);
+    return emptyState();
+  }
+}
+
+function save() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch (e) {
+    toast('⚠️ No se pudo guardar. ¿Almacenamiento lleno?');
+  }
+}
+
+// Pide al navegador que no borre los datos automáticamente
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+
+/* ---------------- Utilidades ---------------- */
+
+const $ = (sel) => document.querySelector(sel);
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function esc(str) {
+  return String(str ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+function uid() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+}
+
+function toast(msg, ms = 2500) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.add('hidden'), ms);
+}
+
+// Diálogo propio (los navegadores pueden bloquear confirm/prompt).
+// Devuelve { ok, value }.
+function openDialog({ message, okLabel = 'Aceptar', cancelLabel = 'Cancelar', danger = false, input = null }) {
+  return new Promise((resolve) => {
+    const dlg = $('#dialog');
+    const ok = $('#dialog-ok');
+    const cancel = $('#dialog-cancel');
+    const field = $('#dialog-input');
+    $('#dialog-msg').textContent = message;
+    ok.textContent = okLabel;
+    cancel.textContent = cancelLabel;
+    ok.className = `btn ${danger ? 'danger-fill' : 'primary'}`;
+    field.classList.toggle('hidden', !input);
+    if (input) {
+      field.type = input.type || 'number';
+      field.value = input.value ?? '';
+      field.placeholder = input.placeholder || '';
+    }
+    dlg.classList.remove('hidden');
+    if (input) setTimeout(() => { field.focus(); field.select(); }, 50);
+    const done = (result) => {
+      dlg.classList.add('hidden');
+      ok.onclick = cancel.onclick = dlg.onclick = field.onkeydown = null;
+      resolve({ ok: result, value: field.value });
+    };
+    ok.onclick = () => done(true);
+    cancel.onclick = () => done(false);
+    dlg.onclick = (e) => { if (e.target === dlg) done(false); };
+    field.onkeydown = (e) => { if (e.key === 'Enter') done(true); };
+  });
+}
+
+async function askConfirm(message, okLabel = 'Aceptar', danger = false) {
+  return (await openDialog({ message, okLabel, danger })).ok;
+}
+
+// Pide un dato; devuelve el texto escrito o null si se cancela
+async function askInput(message, input, okLabel = 'Guardar', cancelLabel = 'Omitir') {
+  const r = await openDialog({ message, okLabel, cancelLabel, input });
+  return r.ok ? r.value : null;
+}
+
+function fmtDuration(ms, withSeconds = false) {
+  const total = Math.floor(ms / 1000);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (withSeconds) return [h, m, s].map((n) => String(n).padStart(2, '0')).join(':');
+  if (h === 0) return `${m} min`;
+  return `${h} h ${m} min`;
+}
+
+function fmtDate(ts) {
+  return new Date(ts).toLocaleDateString('es-ES', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+function toDateInput(ts) {
+  const d = new Date(ts);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function stars(n) {
+  return n ? '★'.repeat(n) + '☆'.repeat(5 - n) : '';
+}
+
+function norm(str) {
+  return String(str || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function coverHTML(item) {
+  const fallback = `<div class="fallback">${esc(item.title)}</div>`;
+  if (!item.cover) return `<div class="cover">${fallback}</div>`;
+  // Si la imagen falla, se muestra el título sobre fondo de color
+  return `<div class="cover"><img src="${esc(item.cover)}" alt="" loading="lazy"
+    onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'fallback',textContent:${esc(JSON.stringify(item.title))}}))"></div>`;
+}
+
+function bookTime(book) {
+  let ms = (book.sessions || []).reduce((sum, s) => sum + (s.end - s.start), 0);
+  if (state.activeTimer && state.activeTimer.bookId === book.id) ms += Date.now() - state.activeTimer.start;
+  return ms;
+}
+
+function findBook(id) {
+  return state.books.find((b) => b.id === id);
+}
+
+function sectionItems(section = ui.section) {
+  return state.books.filter((b) => b.section === section);
+}
+
+function sortedVolumes(series) {
+  return (series.volumes || []).slice().sort((a, b) => a.number - b.number);
+}
+
+const ownedVolumes = (series) => (series.volumes || []).filter((v) => v.owned !== false);
+const wantedVolumes = (series) => (series.volumes || []).filter((v) => v.owned === false);
+
+// Páginas por hora, usando las sesiones en las que apuntaste la página
+function readingSpeed(book) {
+  let pages = 0;
+  let ms = 0;
+  let prev = 0; // la primera sesión empieza en la página 0
+  (book.sessions || []).forEach((s) => {
+    if (s.page == null) { prev = null; return; } // sin dato: no se puede calcular el tramo siguiente
+    if (prev != null && s.page > prev) { pages += s.page - prev; ms += s.end - s.start; }
+    prev = s.page;
+  });
+  if (pages < 1 || ms < 60 * 1000) return null;
+  return pages / (ms / 3600000);
+}
+
+// Portada de la serie = la del tomo con número más bajo que tenga portada
+function refreshSeriesCover(series) {
+  const v = sortedVolumes(series).find((x) => x.cover);
+  if (v) series.cover = v.cover;
+}
+
+/* ---------------- Secciones (Libros / Manga) ---------------- */
+
+function setSection(section) {
+  ui.section = section;
+  ui.filter = 'all';
+  ui.query = '';
+  $('#search').value = '';
+  document.body.dataset.section = section;
+  try { localStorage.setItem(SECTION_KEY, section); } catch (e) { /* sin almacenamiento */ }
+
+  const cfg = SECTIONS[section];
+  document.querySelectorAll('.section-switch button').forEach((b) =>
+    b.classList.toggle('active', b.dataset.section === section));
+  document.querySelector('meta[name="theme-color"]').content = cfg.themeColor;
+  $('#search').placeholder = cfg.search;
+  $('#scan-hint').textContent = cfg.scanHint;
+  $('#status-filter').innerHTML = `<button class="chip active" data-status="all">Todos</button>` +
+    Object.entries(cfg.chips).map(([k, v]) => `<button class="chip" data-status="${k}">${v}</button>`).join('');
+  $('#lookup-result').innerHTML = '';
+  // Reinicia la animación de entrada del contenido
+  const main = $('main');
+  main.classList.remove('switching');
+  void main.offsetWidth;
+  main.classList.add('switching');
+  showView(ui.view);
+}
+
+document.querySelectorAll('.section-switch button').forEach((b) =>
+  b.addEventListener('click', () => { if (b.dataset.section !== ui.section) setSection(b.dataset.section); }));
+
+/* ---------------- Navegación ---------------- */
+
+const VIEW_TITLES = { add: 'Añadir', stats: 'Estadísticas', settings: 'Ajustes' };
+
+function showView(name) {
+  ui.view = name;
+  document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${name}`));
+  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === name));
+  $('#view-title').textContent = name === 'library' ? SECTIONS[ui.section].title : VIEW_TITLES[name];
+  if (name !== 'add') stopScanner();
+  if (name === 'library') renderLibrary(true);
+  if (name === 'stats') renderStats();
+  if (name === 'settings') renderSettings();
+  window.scrollTo(0, 0);
+}
+
+document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => showView(t.dataset.view)));
+
+/* ---------------- Estantería ---------------- */
+
+function renderLibrary(animate = false) {
+  const cfg = SECTIONS[ui.section];
+  $('#shelf').classList.toggle('animate', animate);
+  renderDaily();
+  const q = norm(ui.query);
+  const items = sectionItems()
+    .filter((b) => {
+      if (ui.filter === 'all') return b.status !== 'wish'; // los deseados van en su propio filtro
+      if (ui.filter === 'wish') return b.status === 'wish' || wantedVolumes(b).length > 0;
+      return b.status === ui.filter;
+    })
+    .filter((b) => !q || norm(`${b.title} ${b.authors}`).includes(q))
+    .sort((a, b) => b.addedAt - a.addedAt);
+
+  $('#shelf').innerHTML = items.map((b, i) => {
+    let meta = `<div class="book-stars">${stars(b.rating)}</div>`;
+    if (b.section === 'manga') {
+      const owned = ownedVolumes(b);
+      const read = owned.filter((v) => v.read).length;
+      const wanted = wantedVolumes(b).length;
+      meta = `<div class="book-meta">${read}/${owned.length} tomos${wanted ? ` · 🎁${wanted}` : ''}</div>` + meta;
+    } else if (b.status === 'reading' && b.pages && b.currentPage) {
+      meta = `<div class="book-meta">Pág. ${b.currentPage} de ${b.pages}</div>` + meta;
+    }
+    return `
+      <button class="book ${b.status === 'wish' ? 'wish' : ''}" data-id="${b.id}" style="--i:${Math.min(i, 14)}">
+        ${coverHTML(b)}
+        <span class="badge ${b.status}">${cfg.status[b.status]}</span>
+        <div class="book-title">${esc(b.title)}</div>
+        ${meta}
+      </button>`;
+  }).join('');
+
+  const empty = $('#empty-shelf');
+  if (sectionItems().length === 0) {
+    empty.innerHTML = cfg.empty;
+    empty.classList.remove('hidden');
+  } else if (items.length === 0) {
+    empty.textContent = 'No hay nada que coincida.';
+    empty.classList.remove('hidden');
+  } else {
+    empty.classList.add('hidden');
+  }
+  renderTimerBanner();
+}
+
+$('#shelf').addEventListener('click', (e) => {
+  const btn = e.target.closest('.book');
+  if (btn) openBook(btn.dataset.id);
+});
+
+$('#search').addEventListener('input', (e) => { ui.query = e.target.value; renderLibrary(); });
+
+$('#status-filter').addEventListener('click', (e) => {
+  const chip = e.target.closest('.chip');
+  if (!chip) return;
+  ui.filter = chip.dataset.status;
+  document.querySelectorAll('#status-filter .chip').forEach((c) => c.classList.toggle('active', c === chip));
+  renderLibrary(true);
+});
+
+function renderTimerBanner() {
+  const el = $('#active-timer-banner');
+  const t = state.activeTimer;
+  const book = t && findBook(t.bookId);
+  if (!book) { el.classList.add('hidden'); return; }
+  el.classList.remove('hidden');
+  el.innerHTML = `
+    <span><span class="live"></span>${esc(book.title)} · <span data-timer>${fmtDuration(Date.now() - t.start, true)}</span></span>
+    <button class="btn" data-open="${book.id}">Ver</button>`;
+}
+
+$('#active-timer-banner').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-open]');
+  if (b) openBook(b.dataset.open);
+});
+
+/* ---------------- Ficha del libro / serie ---------------- */
+
+function openBook(id) {
+  const book = findBook(id);
+  if (!book) return;
+  if (book.section !== ui.section) setSection(book.section);
+  ui.openBookId = id;
+  ui.volEdit = false;
+  ui.volAddOpen = false;
+  ui.quoteOpen = false;
+  ui.quoteDraft = '';
+  renderSheet();
+  clearTimeout(ui.closeTimer);
+  $('#sheet').classList.remove('hidden', 'closing');
+  document.body.style.overflow = 'hidden';
+}
+
+function closeSheet() {
+  ui.openBookId = null;
+  const sheet = $('#sheet');
+  if (!sheet.classList.contains('hidden')) {
+    sheet.classList.add('closing'); // animación de bajada
+    clearTimeout(ui.closeTimer);
+    ui.closeTimer = setTimeout(() => sheet.classList.add('hidden'), 220);
+  }
+  document.body.style.overflow = '';
+  if (ui.view === 'library') renderLibrary();
+}
+
+$('#sheet').addEventListener('click', (e) => { if (e.target.hasAttribute('data-close')) closeSheet(); });
+
+function volumesHTML(series) {
+  const vols = sortedVolumes(series);
+  const owned = ownedVolumes(series);
+  const read = owned.filter((v) => v.read).length;
+  const wanted = vols.length - owned.length;
+  const next = vols.length ? vols[vols.length - 1].number + 1 : 1;
+  return `
+    <label class="field">Tomos · ${read} de ${owned.length} leídos${wanted ? ` · ${wanted} deseados` : ''}</label>
+    <div class="card" style="margin:0">
+      ${vols.length ? `
+        <div class="volumes">
+          ${vols.map((v) => {
+            const cls = v.owned === false ? 'wanted' : (v.read ? 'read' : '');
+            const label = v.owned === false ? ', deseado' : (v.read ? ', leído' : '');
+            return `<button class="vol ${cls} ${ui.popVol === v.number ? 'pop' : ''}" data-vol="${v.number}"
+              aria-label="Tomo ${v.number}${label}">${v.number}${ui.volEdit ? '<span class="x">✕</span>' : ''}</button>`;
+          }).join('')}
+        </div>
+        <div class="vol-legend"><span><i></i>Lo tengo</span><span><i class="on"></i>Leído</span>${wanted ? '<span><i class="wanted"></i>Lo quiero</span>' : ''}</div>
+        <p class="muted small" style="margin:4px 0 0">${ui.volEdit ? 'Toca un tomo para quitarlo.'
+          : `Toca un tomo para marcarlo como leído${wanted ? ', o uno deseado cuando lo consigas' : ''}.`}</p>`
+        : '<p class="muted small" style="margin:0">Aún no hay tomos en esta serie.</p>'}
+      <div class="row" style="margin-top:10px">
+        <button class="btn small" id="btn-vol-add">＋ Añadir tomos</button>
+        ${vols.length ? `<button class="btn small" id="btn-vol-edit">${ui.volEdit ? 'Hecho' : 'Quitar tomos'}</button>` : ''}
+      </div>
+      ${ui.volAddOpen ? `
+        <div class="vol-form">
+          <div><label class="field" for="vol-from">Del tomo</label><input id="vol-from" type="number" min="1" inputmode="numeric" value="${next}"></div>
+          <div><label class="field" for="vol-to">al tomo</label><input id="vol-to" type="number" min="1" inputmode="numeric" value="${next}"></div>
+          <select id="vol-mode" aria-label="Cómo añadirlos">
+            <option value="unread">Los tengo, sin leer</option>
+            <option value="read">Los tengo y ya los he leído (antes de usar la app)</option>
+            <option value="wish">🎁 Los quiero (lista de deseos)</option>
+          </select>
+          <button class="btn primary" id="btn-vol-save">Añadir</button>
+        </div>` : ''}
+    </div>`;
+}
+
+// Progreso por páginas (solo libros)
+function progressHTML(book) {
+  const page = book.currentPage || 0;
+  const pct = book.pages ? Math.min(100, Math.round((page / book.pages) * 100)) : null;
+  const speed = readingSpeed(book);
+  const left = speed && book.pages && page < book.pages ? ((book.pages - page) / speed) * 3600000 : null;
+  return `
+    <label class="field">Progreso</label>
+    <div class="card" style="margin:0">
+      <div class="page-row">
+        <span>Página</span>
+        <input id="current-page" type="number" min="0" inputmode="numeric" value="${page || ''}" placeholder="0">
+        <span class="muted">de ${book.pages || '?'}</span>
+        ${pct != null ? `<span class="page-pct">${pct}%</span>` : ''}
+      </div>
+      ${pct != null ? `<div class="progress"><div style="width:${pct}%"></div></div>` : ''}
+      <div class="speed">
+        ${speed ? `<span>⚡ <b>${Math.round(speed)}</b> págs/hora</span>` : ''}
+        ${left ? `<span>⏳ Te quedan <b>~${fmtDuration(left)}</b></span>` : ''}
+        ${!speed ? '<span>Al parar el cronómetro te preguntaré la página para calcular tu velocidad.</span>' : ''}
+      </div>
+      ${book.pages ? '' : '<p class="muted small" style="margin:6px 0 0">Añade el nº de páginas en «Editar datos del libro» para ver el porcentaje.</p>'}
+    </div>`;
+}
+
+// Citas favoritas
+function quotesHTML(book) {
+  const quotes = book.quotes || [];
+  return `
+    <label class="field">Citas favoritas${quotes.length ? ` · ${quotes.length}` : ''}</label>
+    <div class="quotes">
+      ${quotes.slice().reverse().map((q) => `
+        <blockquote class="quote">${esc(q.text)}
+          <footer><span>${q.page ? `Pág. ${q.page} · ` : ''}${fmtDate(q.at)}</span>
+          <button data-del-quote="${q.id}" aria-label="Borrar cita">✕</button></footer>
+        </blockquote>`).join('')}
+    </div>
+    ${ui.quoteOpen ? `
+      <div class="quote-form">
+        <textarea id="quote-text" placeholder="Escribe la frase que te ha gustado…">${esc(ui.quoteDraft)}</textarea>
+        <div class="row">
+          <input id="quote-page" type="number" min="1" inputmode="numeric" placeholder="Página" value="${book.currentPage || ''}">
+          <button class="btn" id="btn-quote-cancel">Cancelar</button>
+          <button class="btn primary" id="btn-quote-save" style="flex:1">Guardar cita</button>
+        </div>
+      </div>` : `
+      <button class="btn small" id="btn-quote-add" style="margin-top:${quotes.length ? 10 : 0}px">＋ Añadir cita</button>`}`;
+}
+
+function renderSheet() {
+  const book = findBook(ui.openBookId);
+  if (!book) { closeSheet(); return; }
+  const isManga = book.section === 'manga';
+  const cfg = SECTIONS[book.section];
+  const running = state.activeTimer && state.activeTimer.bookId === book.id;
+  const sessions = (book.sessions || []).slice().reverse();
+  const vols = book.volumes || [];
+
+  const info = isManga
+    ? `${ownedVolumes(book).length} tomos${book.publisher ? `<br>${esc(book.publisher)}` : ''}`
+    : `${book.pages ? `${book.pages} páginas<br>` : ''}
+       ${book.publisher ? `${esc(book.publisher)}${book.year ? ', ' + esc(book.year) : ''}<br>` : ''}
+       ${book.isbn ? `ISBN ${esc(book.isbn)}` : ''}`;
+
+  $('#sheet-panel').innerHTML = `
+    <div class="row space" style="margin-bottom:10px">
+      <span></span>
+      <button class="btn" data-close>Cerrar</button>
+    </div>
+
+    <div class="detail-head">
+      ${coverHTML(book)}
+      <div>
+        <h2>${esc(book.title)}</h2>
+        <div class="muted">${esc(book.authors || 'Autor desconocido')}</div>
+        <div class="muted small" style="margin-top:6px">${info}</div>
+      </div>
+    </div>
+
+    ${book.status === 'wish' ? `
+      <div class="wish-card">
+        <span>🎁 En tu lista de deseos</span>
+        ${isManga ? '' : '<button class="btn small primary" id="btn-got-it">¡Ya lo tengo!</button>'}
+      </div>
+      ${isManga ? '<p class="muted small">Toca un tomo cuando lo consigas y la serie pasará a tu estantería.</p>' : ''}` : `
+    <label class="field">Estado</label>
+    <div class="seg" id="seg-status">
+      ${MAIN_STATUSES.map((k) =>
+        `<button data-status="${k}" class="${book.status === k ? 'active' : ''}">${cfg.status[k]}</button>`).join('')}
+    </div>`}
+
+    ${book.status === 'read' ? `
+      <label class="field" for="finished-at">${isManga ? 'Completada el' : 'Terminado el'}</label>
+      <input type="date" id="finished-at" value="${book.finishedAt ? toDateInput(book.finishedAt) : ''}">` : ''}
+
+    ${isManga ? volumesHTML(book) : ''}
+
+    ${!isManga && book.status !== 'wish' ? progressHTML(book) : ''}
+
+    ${book.status === 'wish' && !isManga ? '' : `
+    <label class="field">Tiempo de lectura</label>
+    <div class="card" style="margin:0">
+      <div class="timer-big ${running ? 'running' : ''}" data-timer-book="${book.id}">${fmtDuration(bookTime(book), true)}</div>
+      <div class="muted small" style="text-align:center">
+        ${(book.sessions || []).length} sesiones${book.status === 'read' && book.startedAt && book.finishedAt
+          ? ` · ${Math.max(1, Math.round((book.finishedAt - book.startedAt) / 86400000))} días de principio a fin` : ''}
+      </div>
+      <button id="btn-timer" class="btn block ${running ? '' : 'primary'}">${running ? '⏹ Parar sesión' : '▶️ Empezar a leer'}</button>
+      ${sessions.length ? `
+        <details style="margin-top:10px">
+          <summary class="muted small">Ver sesiones</summary>
+          <ul class="sessions">
+            ${sessions.map((s) => `
+              <li><span>${fmtDate(s.start)} · ${fmtDuration(s.end - s.start)}${s.page ? ` <span class="pg">→ pág. ${s.page}</span>` : ''}</span>
+              <button data-del-session="${s.start}" aria-label="Borrar sesión">✕</button></li>`).join('')}
+          </ul>
+        </details>` : ''}
+    </div>
+
+    <label class="field">Valoración</label>
+    <div class="stars" id="stars">
+      ${[1, 2, 3, 4, 5].map((n) => `<button data-star="${n}" class="${n <= (book.rating || 0) ? 'on' : ''} ${ui.popStar && n <= ui.popStar ? 'pop' : ''}"
+        style="animation-delay:${(n - 1) * 50}ms" aria-label="${n} estrellas">★</button>`).join('')}
+    </div>
+
+    <label class="field" for="review">Reseña</label>
+    <textarea id="review" placeholder="¿Qué te ha parecido?">${esc(book.review || '')}</textarea>
+
+    ${quotesHTML(book)}
+    `}
+
+    ${book.status === 'wish' && !isManga ? `
+      <label class="field" for="review">Notas</label>
+      <textarea id="review" placeholder="Dónde comprarlo, precio, quién te lo recomendó…">${esc(book.review || '')}</textarea>` : ''}
+
+    <details style="margin-top:16px">
+      <summary class="muted small">Editar datos ${isManga ? 'de la serie' : 'del libro'}</summary>
+      <label class="field" for="edit-title">${isManga ? 'Serie' : 'Título'}</label>
+      <input id="edit-title" value="${esc(book.title)}">
+      <label class="field" for="edit-authors">Autor</label>
+      <input id="edit-authors" value="${esc(book.authors || '')}">
+      ${isManga ? '' : `
+        <label class="field" for="edit-pages">Páginas</label>
+        <input id="edit-pages" type="number" inputmode="numeric" value="${book.pages || ''}">`}
+    </details>
+
+    <button id="btn-delete" class="btn danger block" style="margin-top:20px">Eliminar ${isManga ? 'serie' : 'libro'}</button>
+  `;
+  ui.popVol = null; // la animación "pop" solo se ve una vez
+  ui.popStar = null;
+}
+
+$('#sheet-panel').addEventListener('click', async (e) => {
+  const book = findBook(ui.openBookId);
+  if (!book) return;
+
+  const st = e.target.closest('[data-status]');
+  if (st) { setStatus(book, st.dataset.status); return; }
+
+  const star = e.target.closest('[data-star]');
+  if (star) {
+    const n = Number(star.dataset.star);
+    book.rating = book.rating === n ? 0 : n; // pulsar la misma estrella la quita
+    ui.popStar = book.rating || null;
+    save(); renderSheet(); return;
+  }
+
+  // ---- Tomos ----
+  const vol = e.target.closest('[data-vol]');
+  if (vol) {
+    const n = Number(vol.dataset.vol);
+    if (ui.volEdit) {
+      book.volumes = book.volumes.filter((v) => v.number !== n);
+    } else {
+      const v = book.volumes.find((x) => x.number === n);
+      ui.popVol = n;
+      if (v.owned === false) {
+        // Tomo deseado → ¡conseguido!
+        v.owned = true;
+        if (book.status === 'wish') book.status = 'pending';
+        toast(`🎉 Tomo ${n} conseguido`);
+      } else {
+        v.read = !v.read;
+        v.readAt = v.read ? Date.now() : null;
+        if (!v.read) ui.popVol = null;
+        if (v.read && book.status === 'pending') { book.status = 'reading'; book.startedAt = book.startedAt || Date.now(); }
+      }
+    }
+    save(); renderSheet(); return;
+  }
+  if (e.target.id === 'btn-vol-edit') { ui.volEdit = !ui.volEdit; ui.volAddOpen = false; renderSheet(); return; }
+  if (e.target.id === 'btn-vol-add') { ui.volAddOpen = !ui.volAddOpen; ui.volEdit = false; renderSheet(); return; }
+  if (e.target.id === 'btn-vol-save') {
+    const from = parseInt($('#vol-from').value, 10);
+    const to = parseInt($('#vol-to').value, 10) || from;
+    const mode = $('#vol-mode').value;
+    const alreadyRead = mode === 'read';
+    if (!from || from < 1 || to < from || to - from > 300) { toast('Revisa los números de tomo'); return; }
+    let added = 0;
+    for (let n = from; n <= to; n++) {
+      if (book.volumes.some((v) => v.number === n)) continue;
+      // Los ya leídos "de antes" no cuentan en las estadísticas del mes (readAt = null)
+      book.volumes.push({ number: n, isbn: '', cover: '', pages: null, owned: mode !== 'wish', read: alreadyRead, readAt: null });
+      added++;
+    }
+    if (mode !== 'wish' && added && book.status === 'wish') book.status = 'pending';
+    if (alreadyRead && added && book.status === 'pending') { book.status = 'reading'; book.startedAt = book.startedAt || Date.now(); }
+    ui.volAddOpen = false;
+    save(); renderSheet();
+    toast(added ? `${added} tomo${added > 1 ? 's' : ''} añadido${added > 1 ? 's' : ''}` : 'Esos tomos ya estaban');
+    return;
+  }
+
+  if (e.target.id === 'btn-timer') { toggleTimer(book); return; }
+
+  // ---- Lista de deseos ----
+  if (e.target.id === 'btn-got-it') {
+    book.status = 'pending';
+    book.addedAt = Date.now(); // aparece el primero en la estantería
+    setFilter('all');
+    save(); renderSheet();
+    toast(`🎉 «${book.title}» ya está en tu estantería`);
+    return;
+  }
+
+  // ---- Citas ----
+  if (e.target.id === 'btn-quote-add') { ui.quoteOpen = true; ui.quoteDraft = ''; renderSheet(); $('#quote-text').focus(); return; }
+  if (e.target.id === 'btn-quote-cancel') { ui.quoteOpen = false; ui.quoteDraft = ''; renderSheet(); return; }
+  if (e.target.id === 'btn-quote-save') {
+    const text = $('#quote-text').value.trim();
+    if (!text) { toast('Escribe la cita'); return; }
+    book.quotes = book.quotes || [];
+    book.quotes.push({ id: uid(), text, page: parseInt($('#quote-page').value, 10) || null, at: Date.now() });
+    ui.quoteOpen = false;
+    ui.quoteDraft = '';
+    save(); renderSheet();
+    toast('Cita guardada 💬');
+    return;
+  }
+  const delQ = e.target.closest('[data-del-quote]');
+  if (delQ) {
+    if (!(await askConfirm('¿Borrar esta cita?', 'Borrar', true))) return;
+    book.quotes = (book.quotes || []).filter((q) => q.id !== delQ.dataset.delQuote);
+    save(); renderSheet(); return;
+  }
+
+  const del = e.target.closest('[data-del-session]');
+  if (del) {
+    if (!(await askConfirm('¿Borrar esta sesión de lectura?', 'Borrar', true))) return;
+    book.sessions = book.sessions.filter((s) => String(s.start) !== del.dataset.delSession);
+    save(); renderSheet(); return;
+  }
+
+  if (e.target.id === 'btn-delete') {
+    const what = book.section === 'manga'
+      ? `¿Eliminar la serie «${book.title}» y sus ${(book.volumes || []).length} tomos?`
+      : `¿Eliminar «${book.title}» de tu biblioteca?`;
+    if (!(await askConfirm(`${what}\nSe borrarán también sus sesiones y su reseña.`, 'Eliminar', true))) return;
+    if (state.activeTimer && state.activeTimer.bookId === book.id) state.activeTimer = null;
+    state.books = state.books.filter((b) => b.id !== book.id);
+    save(); closeSheet(); toast('Eliminado');
+  }
+});
+
+$('#sheet-panel').addEventListener('change', (e) => {
+  const book = findBook(ui.openBookId);
+  if (!book) return;
+  const v = e.target.value;
+  switch (e.target.id) {
+    case 'review': book.review = v; break;
+    case 'finished-at': if (v) book.finishedAt = new Date(`${v}T12:00:00`).getTime(); break;
+    case 'edit-title': if (v.trim()) book.title = v.trim(); break;
+    case 'edit-authors': book.authors = v.trim(); break;
+    case 'edit-pages': book.pages = Number(v) || null; break;
+    case 'current-page': {
+      const n = Math.max(0, parseInt(v, 10) || 0);
+      book.currentPage = book.pages ? Math.min(n, book.pages) : n;
+      break;
+    }
+    default: return;
+  }
+  save();
+  if (e.target.id !== 'review') renderSheet();
+});
+
+// Guarda el borrador de la cita mientras escribes (por si se redibuja la ficha)
+$('#sheet-panel').addEventListener('input', (e) => {
+  if (e.target.id === 'quote-text') ui.quoteDraft = e.target.value;
+});
+
+function setStatus(book, status) {
+  if (book.status === status) return;
+  book.status = status;
+  if (status === 'reading' && !book.startedAt) book.startedAt = Date.now();
+  if (status === 'read') {
+    book.finishedAt = book.finishedAt || Date.now();
+    if (book.pages) book.currentPage = book.pages;
+    if (state.activeTimer && state.activeTimer.bookId === book.id) stopTimer();
+  } else {
+    book.finishedAt = null;
+  }
+  save(); renderSheet();
+}
+
+/* ---------------- Cronómetro ---------------- */
+
+async function toggleTimer(book) {
+  if (state.activeTimer && state.activeTimer.bookId === book.id) {
+    const session = stopTimer();
+    renderSheet();
+    if (session && book.section === 'books') await askPage(book, session);
+    return;
+  } else {
+    if (state.activeTimer) stopTimer(); // solo un cronómetro a la vez
+    state.activeTimer = { bookId: book.id, start: Date.now() };
+    if (book.status !== 'reading') {
+      book.status = 'reading';
+      book.startedAt = book.startedAt || Date.now();
+      book.finishedAt = null;
+    }
+    save();
+  }
+  renderSheet();
+}
+
+function stopTimer() {
+  const t = state.activeTimer;
+  if (!t) return;
+  const book = findBook(t.bookId);
+  const end = Date.now();
+  state.activeTimer = null;
+  let session = null;
+  if (book && end - t.start >= MIN_SESSION_MS) {
+    book.sessions = book.sessions || [];
+    session = { start: t.start, end };
+    book.sessions.push(session);
+    toast(`Sesión guardada: ${fmtDuration(end - t.start)}`);
+  } else if (book) {
+    toast('Sesión demasiado corta, no se ha guardado');
+  }
+  save();
+  return session;
+}
+
+// Al acabar una sesión de un libro: ¿en qué página te has quedado?
+async function askPage(book, session) {
+  const value = await askInput(
+    `¿En qué página te has quedado?${book.pages ? ` (de ${book.pages})` : ''}`,
+    { value: book.currentPage || '', placeholder: 'Nº de página' },
+  );
+  const n = parseInt(value, 10);
+  if (!n || n < 1) return;
+  session.page = book.pages ? Math.min(n, book.pages) : n;
+  book.currentPage = session.page;
+  save();
+  if (ui.openBookId === book.id) renderSheet();
+  if (book.pages && session.page >= book.pages && book.status !== 'read') {
+    if (await askConfirm(`¡Has llegado al final! 🎉\n¿Marcar «${book.title}» como leído?`, 'Sí, terminado')) setStatus(book, 'read');
+  }
+}
+
+// Actualiza los relojes en pantalla cada segundo
+setInterval(() => {
+  const t = state.activeTimer;
+  if (!t) return;
+  document.querySelectorAll('[data-timer]').forEach((el) => { el.textContent = fmtDuration(Date.now() - t.start, true); });
+  const big = document.querySelector(`[data-timer-book="${t.bookId}"]`);
+  const book = findBook(t.bookId);
+  if (big && book) big.textContent = fmtDuration(bookTime(book), true);
+}, 1000);
+
+/* ---------------- Añadir: escáner e ISBN ---------------- */
+
+let scanner = null;
+
+$('#btn-scan').addEventListener('click', startScanner);
+$('#btn-scan-stop').addEventListener('click', stopScanner);
+
+async function startScanner() {
+  if (typeof Html5Qrcode === 'undefined') {
+    toast('No se pudo cargar el escáner. Comprueba tu conexión.');
+    return;
+  }
+  $('#lookup-result').innerHTML = '';
+  scanner = new Html5Qrcode('scanner', {
+    formatsToSupport: [Html5QrcodeSupportedFormats.EAN_13],
+    verbose: false,
+  });
+  $('#btn-scan').classList.add('hidden');
+  $('#btn-scan-stop').classList.remove('hidden');
+  try {
+    await scanner.start(
+      { facingMode: 'environment' },
+      { fps: 10, qrbox: { width: 260, height: 130 }, aspectRatio: 1.333 },
+      (text) => {
+        if (!/^97[89]\d{10}$/.test(text)) return; // solo códigos de libros
+        if (navigator.vibrate) navigator.vibrate(80);
+        stopScanner();
+        $('#isbn-input').value = text;
+        lookupAndShow(text);
+      },
+      () => {},
+    );
+  } catch (err) {
+    console.error(err);
+    stopScanner();
+    toast('No se pudo abrir la cámara. Revisa los permisos.');
+  }
+}
+
+async function stopScanner() {
+  $('#btn-scan').classList.remove('hidden');
+  $('#btn-scan-stop').classList.add('hidden');
+  if (!scanner) return;
+  const s = scanner;
+  scanner = null;
+  try { if (s.isScanning) await s.stop(); s.clear(); } catch (e) { /* ya estaba parado */ }
+}
+
+$('#isbn-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const isbn = normalizeIsbn($('#isbn-input').value);
+  if (!isbn) { toast('Ese ISBN no parece válido'); return; }
+  lookupAndShow(isbn);
+});
+
+$('#btn-manual').addEventListener('click', () => {
+  stopScanner();
+  showCandidate({ isbn: '', title: '', authors: '', pages: null, publisher: '', year: '', cover: '' }, false);
+});
+
+function normalizeIsbn(value) {
+  const clean = String(value).toUpperCase().replace(/[^0-9X]/g, '');
+  return /^(\d{9}[\dX]|\d{13})$/.test(clean) ? clean : null;
+}
+
+async function lookupBook(isbn) {
+  const [ol, gb] = await Promise.allSettled([
+    fetch(`https://openlibrary.org/api/books?bibkeys=ISBN:${isbn}&format=json&jscmd=data`).then((r) => r.json()),
+    fetch(`https://www.googleapis.com/books/v1/volumes?q=isbn:${isbn}`).then((r) => r.json()),
+  ]);
+
+  const o = ol.status === 'fulfilled' ? ol.value[`ISBN:${isbn}`] : null;
+  const g = gb.status === 'fulfilled' && gb.value.items ? gb.value.items[0].volumeInfo : null;
+  if (!o && !g) return null;
+
+  const gCover = g && g.imageLinks && (g.imageLinks.thumbnail || g.imageLinks.smallThumbnail);
+  const oCover = o && o.cover && (o.cover.large || o.cover.medium);
+  return {
+    isbn,
+    title: (g && g.title) || (o && o.title) || 'Sin título',
+    subtitle: (g && g.subtitle) || (o && o.subtitle) || '',
+    authors: (g && g.authors && g.authors.join(', ')) || (o && o.authors && o.authors.map((a) => a.name).join(', ')) || '',
+    pages: (g && g.pageCount) || (o && o.number_of_pages) || null,
+    publisher: (g && g.publisher) || (o && o.publishers && o.publishers[0] && o.publishers[0].name) || '',
+    year: ((g && g.publishedDate) || (o && o.publish_date) || '').match(/\d{4}/)?.[0] || '',
+    cover: (oCover || gCover || '').replace('http://', 'https://'),
+  };
+}
+
+// Intenta separar "One Piece, Vol. 3" → { series: "One Piece", number: 3 }
+function parseVolumeTitle(title, subtitle = '') {
+  const text = `${title} ${subtitle}`.trim();
+  const re = /^(.*?)[\s,.:\-–#(]*(?:vol(?:ume|umen)?\.?|tomo|n[º°o]\.?|#|\()?\s*(\d{1,3})(?:\s*(?:\/|de)\s*\d+)?\)?\s*$/i;
+  const m = title.match(re) || text.match(re);
+  if (m && m[1].trim()) return { series: m[1].trim().replace(/[,.:\-–]+$/, ''), number: Number(m[2]) };
+  return { series: title.trim(), number: null };
+}
+
+function findSeries(name) {
+  const n = norm(name);
+  if (!n) return null;
+  return sectionItems('manga').find((s) => norm(s.title) === n)
+    || sectionItems('manga').find((s) => n.startsWith(norm(s.title)) || norm(s.title).startsWith(n));
+}
+
+let pendingData = null;
+
+async function lookupAndShow(isbn) {
+  const box = $('#lookup-result');
+
+  // ¿Ya lo tienes?
+  if (ui.section === 'books') {
+    const existing = sectionItems('books').find((b) => b.isbn === isbn);
+    if (existing && existing.status === 'wish') {
+      box.innerHTML = `<div class="card"><p>🎁 «${esc(existing.title)}» está en tu lista de deseos.</p>
+        <button class="btn primary block" data-got-book="${existing.id}">¡Ya lo tengo!</button>
+        <button class="btn block" data-open="${existing.id}">Ver ficha</button></div>`;
+      return;
+    }
+    if (existing) {
+      box.innerHTML = `<div class="card"><p>✅ Este libro ya está en tu biblioteca.</p>
+        <button class="btn primary block" data-open="${existing.id}">Ver «${esc(existing.title)}»</button></div>`;
+      return;
+    }
+  } else {
+    for (const s of sectionItems('manga')) {
+      const v = (s.volumes || []).find((x) => x.isbn === isbn);
+      if (v && v.owned === false) {
+        box.innerHTML = `<div class="card"><p>🎁 El tomo ${v.number} de «${esc(s.title)}» está en tu lista de deseos.</p>
+          <button class="btn primary block" data-got-vol="${s.id}:${v.number}">¡Ya lo tengo!</button>
+          <button class="btn block" data-open="${s.id}">Ver la serie</button></div>`;
+        return;
+      }
+      if (v) {
+        box.innerHTML = `<div class="card"><p>✅ Ya tienes el tomo ${v.number} de «${esc(s.title)}».</p>
+          <button class="btn primary block" data-open="${s.id}">Ver la serie</button></div>`;
+        return;
+      }
+    }
+  }
+
+  box.innerHTML = '<div class="card muted">Buscando…</div>';
+  let data = null;
+  try { data = await lookupBook(isbn); } catch (e) { console.error(e); }
+  showCandidate(data || { isbn, title: '', authors: '', pages: null, publisher: '', year: '', cover: '' }, !!data);
+}
+
+function showCandidate(data, found) {
+  pendingData = data;
+  const box = $('#lookup-result');
+  const notFound = found ? '' : `<p class="muted small" style="margin-top:0">${data.isbn
+    ? 'No he encontrado este ISBN en internet. Rellena los datos a mano:' : 'Rellena los datos:'}</p>`;
+
+  if (ui.section === 'books') {
+    box.innerHTML = `
+      <div class="card">
+        ${notFound}
+        ${found ? `
+          <div class="result">
+            ${coverHTML(data)}
+            <div>
+              <h3>${esc(data.title)}</h3>
+              <div class="muted">${esc(data.authors)}</div>
+              <div class="muted small">${data.pages ? data.pages + ' págs.' : ''} ${esc(data.year)}</div>
+            </div>
+          </div>` : `
+          <label class="field" for="manual-title">Título</label>
+          <input id="manual-title">
+          <label class="field" for="manual-authors">Autor</label>
+          <input id="manual-authors">`}
+        <label class="field">¿Cómo lo añado?</label>
+        <div class="seg" style="grid-template-columns:repeat(2,1fr)">
+          <button data-add="pending">Pendiente</button>
+          <button data-add="reading">Leyendo</button>
+          <button data-add="read">Ya leído</button>
+          <button data-add="wish">🎁 Lo quiero</button>
+        </div>
+      </div>`;
+    return;
+  }
+
+  // Manga: elegir serie y número de tomo
+  const parsed = found ? parseVolumeTitle(data.title, data.subtitle) : { series: '', number: null };
+  const match = found ? findSeries(parsed.series) : null;
+  const series = sectionItems('manga').slice().sort((a, b) => a.title.localeCompare(b.title));
+  let suggested = parsed.number;
+  if (!suggested && match) {
+    const nums = (match.volumes || []).map((v) => v.number);
+    suggested = nums.length ? Math.max(...nums) + 1 : 1;
+  }
+
+  box.innerHTML = `
+    <div class="card">
+      ${notFound}
+      ${found ? `
+        <div class="result">
+          ${coverHTML(data)}
+          <div>
+            <h3>${esc(data.title)}</h3>
+            <div class="muted">${esc(data.authors)}</div>
+            <div class="muted small">${esc(data.publisher)} ${esc(data.year)}</div>
+          </div>
+        </div>` : ''}
+      ${series.length ? `
+        <label class="field" for="m-series">Serie</label>
+        <select id="m-series">
+          ${series.map((s) => `<option value="${s.id}" ${match && match.id === s.id ? 'selected' : ''}>${esc(s.title)}</option>`).join('')}
+          <option value="__new" ${match ? '' : 'selected'}>➕ Nueva serie…</option>
+        </select>` : ''}
+      <div id="m-new-wrap" class="${match ? 'hidden' : ''}">
+        <label class="field" for="m-new-series">${series.length ? 'Nombre de la nueva serie' : 'Serie'}</label>
+        <input id="m-new-series" value="${esc(parsed.series)}" placeholder="p. ej. One Piece">
+      </div>
+      <label class="field" for="m-number">Tomo nº</label>
+      <input id="m-number" type="number" min="1" inputmode="numeric" value="${suggested || ''}">
+      <label class="field">¿Cómo lo añado?</label>
+      <div class="seg" style="grid-template-columns:repeat(3,1fr)">
+        <button data-add-manga="unread">Sin leer</button>
+        <button data-add-manga="read">Ya leído</button>
+        <button data-add-manga="wish">🎁 Lo quiero</button>
+      </div>
+    </div>`;
+}
+
+$('#lookup-result').addEventListener('change', (e) => {
+  if (e.target.id === 'm-series') $('#m-new-wrap').classList.toggle('hidden', e.target.value !== '__new');
+});
+
+$('#lookup-result').addEventListener('click', (e) => {
+  const open = e.target.closest('[data-open]');
+  if (open) { openBook(open.dataset.open); return; }
+
+  // Escaneado en la tienda algo de la lista de deseos → ¡conseguido!
+  const gotBook = e.target.closest('[data-got-book]');
+  if (gotBook) {
+    const b = findBook(gotBook.dataset.gotBook);
+    b.status = 'pending'; b.addedAt = Date.now();
+    save(); resetAddView(); toast(`🎉 «${b.title}» ya está en tu estantería`);
+    setFilter('all'); showView('library'); openBook(b.id);
+    return;
+  }
+  const gotVol = e.target.closest('[data-got-vol]');
+  if (gotVol) {
+    const [id, num] = gotVol.dataset.gotVol.split(':');
+    const s = findBook(id);
+    const v = s.volumes.find((x) => x.number === Number(num));
+    v.owned = true;
+    if (s.status === 'wish') s.status = 'pending';
+    ui.popVol = v.number;
+    save(); resetAddView(); toast(`🎉 Tomo ${v.number} conseguido`);
+    setFilter('all'); showView('library'); openBook(s.id);
+    return;
+  }
+  if (!pendingData) return;
+
+  const add = e.target.closest('[data-add]');
+  if (add) {
+    const data = { ...pendingData };
+    const t = $('#manual-title');
+    if (t) {
+      data.title = t.value.trim();
+      data.authors = $('#manual-authors').value.trim();
+      if (!data.title) { toast('Escribe al menos el título'); return; }
+    }
+    addBook(data, add.dataset.add);
+    return;
+  }
+
+  const addM = e.target.closest('[data-add-manga]');
+  if (addM) {
+    const sel = $('#m-series');
+    const seriesId = sel && sel.value !== '__new' ? sel.value : null;
+    const name = $('#m-new-series').value.trim();
+    const number = parseInt($('#m-number').value, 10);
+    if (!seriesId && !name) { toast('Escribe el nombre de la serie'); return; }
+    if (!number || number < 1) { toast('Indica el número de tomo'); return; }
+    addMangaVolume(pendingData, seriesId, name, number, addM.dataset.addManga);
+  }
+});
+
+// Cambia el filtro de la estantería (p. ej., para ver lo que acabas de añadir)
+function setFilter(filter) {
+  ui.filter = filter;
+  document.querySelectorAll('#status-filter .chip').forEach((c) => c.classList.toggle('active', c.dataset.status === filter));
+}
+
+function resetAddView() {
+  pendingData = null;
+  $('#lookup-result').innerHTML = '';
+  $('#isbn-input').value = '';
+}
+
+function addBook(data, status) {
+  const now = Date.now();
+  const book = {
+    id: uid(),
+    section: 'books',
+    isbn: data.isbn, title: data.title, authors: data.authors, pages: data.pages,
+    publisher: data.publisher, year: data.year, cover: data.cover,
+    status,
+    rating: 0,
+    review: '',
+    sessions: [],
+    quotes: [],
+    currentPage: status === 'read' && data.pages ? data.pages : 0,
+    addedAt: now,
+    startedAt: status === 'pending' || status === 'wish' ? null : now,
+    finishedAt: status === 'read' ? now : null,
+  };
+  state.books.push(book);
+  save();
+  resetAddView();
+  toast(status === 'wish' ? `«${book.title}» añadido a tu lista de deseos 🎁` : `«${book.title}» añadido 📚`);
+  setFilter(status === 'wish' ? 'wish' : 'all');
+  showView('library');
+  openBook(book.id);
+}
+
+// mode: 'unread' | 'read' | 'wish'
+function addMangaVolume(data, seriesId, name, number, mode) {
+  const now = Date.now();
+  const read = mode === 'read';
+  const wish = mode === 'wish';
+  let series = seriesId ? findBook(seriesId) : findSeries(name);
+  if (series && norm(series.title) !== norm(name) && !seriesId) series = null; // solo coincidencia exacta al crear
+  if (!series) {
+    series = {
+      id: uid(),
+      section: 'manga',
+      title: name,
+      authors: data.authors || '',
+      publisher: data.publisher || '',
+      cover: '',
+      status: wish ? 'wish' : 'pending',
+      rating: 0,
+      review: '',
+      sessions: [],
+      quotes: [],
+      volumes: [],
+      addedAt: now,
+      startedAt: null,
+      finishedAt: null,
+    };
+    state.books.push(series);
+  }
+  if (series.volumes.some((v) => v.number === number)) {
+    toast(`El tomo ${number} ya está en «${series.title}»`);
+    return;
+  }
+  series.volumes.push({
+    number, isbn: data.isbn || '', cover: data.cover || '', pages: data.pages || null,
+    owned: !wish, read, readAt: read ? now : null,
+  });
+  if (!series.authors && data.authors) series.authors = data.authors;
+  if (!wish && series.status === 'wish') series.status = 'pending';
+  if (read && series.status === 'pending') { series.status = 'reading'; series.startedAt = series.startedAt || now; }
+  refreshSeriesCover(series);
+  save();
+  resetAddView();
+  toast(wish ? `Tomo ${number} de «${series.title}» en tu lista de deseos 🎁` : `Tomo ${number} añadido a «${series.title}» ⛩️`);
+  setFilter(series.status === 'wish' ? 'wish' : 'all');
+  showView('library');
+  openBook(series.id);
+}
+
+/* ---------------- Estadísticas ---------------- */
+
+$('#year-prev').addEventListener('click', () => { ui.statsYear--; renderStats(); });
+$('#year-next').addEventListener('click', () => { ui.statsYear++; renderStats(); });
+
+const inYear = (ts, year) => ts && new Date(ts).getFullYear() === year;
+
+// Calcula las cifras de una sección para un año
+function sectionStats(section, year) {
+  const items = sectionItems(section);
+  let readingMs = 0;
+  items.forEach((b) => (b.sessions || []).forEach((s) => { if (inYear(s.start, year)) readingMs += s.end - s.start; }));
+
+  if (section === 'books') {
+    const finished = items.filter((b) => b.status === 'read' && inYear(b.finishedAt, year));
+    const timed = finished.filter((b) => (b.sessions || []).length);
+    return {
+      count: finished.length,
+      dates: finished.map((b) => b.finishedAt),
+      readingMs,
+      pages: finished.reduce((sum, b) => sum + (b.pages || 0), 0),
+      avg: timed.length ? timed.reduce((sum, b) => sum + bookTime(b), 0) / timed.length : 0,
+    };
+  }
+
+  const volsRead = [];
+  items.forEach((s) => (s.volumes || []).forEach((v) => { if (v.read && inYear(v.readAt, year)) volsRead.push(v); }));
+  return {
+    count: volsRead.length,
+    dates: volsRead.map((v) => v.readAt),
+    readingMs,
+    pages: volsRead.reduce((sum, v) => sum + (v.pages || 0), 0),
+    completed: items.filter((s) => s.status === 'read' && inYear(s.finishedAt, year)).length,
+    ongoing: items.filter((s) => s.status === 'reading').length,
+  };
+}
+
+function renderStats() {
+  const year = ui.statsYear;
+  const section = ui.section;
+  const unit = SECTIONS[section].unit;
+  const st = sectionStats(section, year);
+  $('#stats-year').textContent = year;
+
+  // Reto anual de la sección
+  const goal = state.goals[section][year] || 0;
+  const pct = goal ? Math.min(100, Math.round((st.count / goal) * 100)) : 0;
+  $('#goal-box').innerHTML = `
+    <label class="field" for="goal-input">Reto ${year} · ${unit}</label>
+    <input id="goal-input" type="number" min="0" inputmode="numeric" placeholder="Nº de ${unit}" value="${goal || ''}">
+    ${goal ? `
+        <div class="progress"><div style="width:0%" data-width="${pct}"></div></div>
+      <div class="row space small"><span><b>${st.count}</b> de ${goal} ${unit}</span><span>${pct}%</span></div>
+      ${st.count >= goal ? '<p>🎉 ¡Reto conseguido!</p>' : ''}` :
+      `<p class="muted small">Ponte una meta de ${unit} para este año.</p>`}`;
+
+  // Gráfico por meses
+  $('#chart-title').textContent = section === 'books' ? 'Libros terminados por mes' : 'Tomos leídos por mes';
+  const perMonth = Array(12).fill(0);
+  st.dates.forEach((ts) => { perMonth[new Date(ts).getMonth()]++; });
+  const max = Math.max(1, ...perMonth);
+  $('#month-chart').innerHTML = perMonth.map((n, i) => `
+    <div class="col" style="--i:${i}">
+      <span class="val">${n || ''}</span>
+      <div class="bar" style="height:${(n / max) * 100}%"></div>
+      <span class="lbl">${MONTHS[i]}</span>
+    </div>`).join('');
+
+  // Resumen de la sección
+  $('#summary-title').textContent = section === 'books' ? 'Resumen de libros' : 'Resumen de manga';
+  $('#stats-summary').innerHTML = section === 'books' ? `
+    <div><b>${st.count}</b><span>libros leídos</span></div>
+    <div><b>${fmtDuration(st.readingMs)}</b><span>tiempo leyendo</span></div>
+    <div><b>${st.pages.toLocaleString('es-ES')}</b><span>páginas</span></div>
+    <div><b>${st.avg ? fmtDuration(st.avg) : '—'}</b><span>media por libro</span></div>` : `
+    <div><b>${st.count}</b><span>tomos leídos</span></div>
+    <div><b>${fmtDuration(st.readingMs)}</b><span>tiempo leyendo</span></div>
+    <div><b>${st.completed}</b><span>series completadas</span></div>
+    <div><b>${st.ongoing}</b><span>series en curso</span></div>`;
+
+  // Total (las dos secciones)
+  const b = section === 'books' ? st : sectionStats('books', year);
+  const m = section === 'manga' ? st : sectionStats('manga', year);
+  $('#total-title').textContent = `Total ${year}`;
+  $('#stats-total').innerHTML = `
+    <div><b>${b.count}</b><span>libros leídos</span></div>
+    <div><b>${m.count}</b><span>tomos de manga</span></div>
+    <div><b>${fmtDuration(b.readingMs + m.readingMs)}</b><span>tiempo total</span></div>
+    <div><b>${(b.pages + m.pages).toLocaleString('es-ES')}</b><span>páginas</span></div>`;
+
+  // Entrada escalonada de las cifras y llenado de la barra del reto
+  document.querySelectorAll('#stats-summary > div, #stats-total > div').forEach((el, i) => el.style.setProperty('--i', i % 4));
+  setTimeout(() => document.querySelectorAll('.progress > div[data-width]').forEach((el) => {
+    el.style.width = `${el.dataset.width}%`;
+  }), 60);
+}
+
+$('#goal-box').addEventListener('change', (e) => {
+  if (e.target.id !== 'goal-input') return;
+  const n = Math.max(0, parseInt(e.target.value, 10) || 0);
+  const goals = state.goals[ui.section];
+  if (n) goals[ui.statsYear] = n; else delete goals[ui.statsYear];
+  save(); renderStats();
+});
+
+/* ---------------- Racha y recordatorio diario ---------------- */
+
+function dayKey(date) {
+  const d = new Date(date);
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+}
+
+// Días en los que hubo lectura: sesiones de cronómetro, tomos marcados o libros terminados
+function readingDays() {
+  const days = new Set();
+  state.books.forEach((b) => {
+    (b.sessions || []).forEach((s) => days.add(dayKey(s.start)));
+    (b.volumes || []).forEach((v) => { if (v.readAt) days.add(dayKey(v.readAt)); });
+    if (b.finishedAt) days.add(dayKey(b.finishedAt));
+  });
+  if (state.activeTimer) days.add(dayKey(Date.now()));
+  return days;
+}
+
+function streakInfo() {
+  const days = readingDays();
+  const readToday = days.has(dayKey(new Date()));
+  const d = new Date();
+  if (!readToday) d.setDate(d.getDate() - 1); // la racha sigue viva hasta que acabe el día
+  let streak = 0;
+  while (days.has(dayKey(d))) { streak++; d.setDate(d.getDate() - 1); }
+  return { readToday, streak };
+}
+
+function reminderDue() {
+  const r = state.reminder;
+  if (!r || !r.enabled) return false;
+  const [h, m] = (r.time || '21:00').split(':').map(Number);
+  const now = new Date();
+  return now.getHours() * 60 + now.getMinutes() >= h * 60 + m;
+}
+
+// El libro o serie "en curso" con actividad más reciente
+function currentReading() {
+  const last = (b) => Math.max(b.startedAt || 0, ...(b.sessions || []).map((s) => s.end),
+    ...(b.volumes || []).map((v) => v.readAt || 0));
+  return state.books.filter((b) => b.status === 'reading').sort((a, b) => last(b) - last(a))[0] || null;
+}
+
+function renderDaily() {
+  const { readToday, streak } = streakInfo();
+  const showReminder = !readToday && reminderDue();
+  ui.lastDue = showReminder;
+  const current = currentReading();
+
+  const streakText = streak
+    ? `<span><span class="flame">🔥</span> <b>${streak}</b> ${streak === 1 ? 'día' : 'días'} seguidos leyendo</span>`
+    : '<span class="muted">Lee hoy para empezar una racha 🔥</span>';
+
+  $('#daily').innerHTML = `
+    ${showReminder ? `
+      <div class="reminder">
+        <p>⏰ Aún no has leído hoy${streak ? ` — ¡no pierdas tu racha de ${streak} ${streak === 1 ? 'día' : 'días'}!` : ''}</p>
+        ${current
+          ? `<button class="btn" data-start-reading="${current.id}">▶️ Leer «${esc(current.title)}»</button>`
+          : '<span class="small">Abre un libro y pulsa <b>Empezar a leer</b>.</span>'}
+      </div>` : ''}
+    <div class="streak ${streak ? 'on' : ''}">
+      ${streakText}
+      ${readToday ? '<span class="done">✓ Hoy ya has leído</span>' : ''}
+    </div>`;
+}
+
+$('#daily').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-start-reading]');
+  if (!btn) return;
+  const book = findBook(btn.dataset.startReading);
+  if (!book) return;
+  openBook(book.id);
+  if (!(state.activeTimer && state.activeTimer.bookId === book.id)) toggleTimer(book);
+});
+
+// Si la app está abierta cuando llega la hora, el aviso aparece solo
+setInterval(() => {
+  if (ui.view !== 'library') return;
+  const due = !streakInfo().readToday && reminderDue();
+  if (due !== ui.lastDue) {
+    renderDaily();
+    if (due && navigator.vibrate) navigator.vibrate([60, 60, 60]);
+  }
+}, 30 * 1000);
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && ui.view === 'library') renderDaily();
+});
+
+$('#reminder-on').addEventListener('change', (e) => {
+  state.reminder.enabled = e.target.checked;
+  save();
+  toast(e.target.checked ? `Recordatorio activado a las ${state.reminder.time}` : 'Recordatorio desactivado');
+});
+
+$('#reminder-time').addEventListener('change', (e) => {
+  if (!e.target.value) return;
+  state.reminder.time = e.target.value;
+  save();
+  toast(`Te avisaré a partir de las ${e.target.value}`);
+});
+
+/* ---------------- Copia de seguridad ---------------- */
+
+function renderSettings() {
+  $('#reminder-on').checked = !!state.reminder.enabled;
+  $('#reminder-time').value = state.reminder.time;
+  const last = localStorage.getItem('biblioteca.lastExport');
+  const nb = sectionItems('books').length;
+  const nm = sectionItems('manga').length;
+  $('#backup-info').textContent = `${nb} libros y ${nm} series de manga. ` +
+    (last ? `Última copia: ${fmtDate(Number(last))}.` : 'Aún no has hecho ninguna copia.');
+
+  const backups = getAutoBackups();
+  $('#auto-backups').innerHTML = backups.length ? backups.map((b, i) => {
+    let count = '?';
+    try { count = JSON.parse(b.data).books.length; } catch (e) { /* copia dañada */ }
+    const when = new Date(b.at).toLocaleString('es-ES', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+    return `<li><span><b>${when}</b> · ${count} elementos<br><span class="muted">${esc(b.reason)}</span></span>
+      <button class="btn small" data-restore="${i}">Restaurar</button></li>`;
+  }).join('') : '<li class="muted">Todavía no hay copias automáticas.</li>';
+
+  $('#app-version').textContent = `Mi Biblioteca ${APP_VERSION}`;
+}
+
+$('#auto-backups').addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-restore]');
+  if (!btn) return;
+  const backup = getAutoBackups()[Number(btn.dataset.restore)];
+  if (!backup) return;
+  let data;
+  try { data = JSON.parse(backup.data); } catch (err) { toast('Esa copia está dañada'); return; }
+  const ok = await askConfirm(`¿Volver a la copia del ${fmtDate(backup.at)} (${data.books.length} elementos)?\n` +
+    'Antes guardaré tus datos actuales como otra copia, por si quieres deshacerlo.', 'Restaurar', true);
+  if (!ok) return;
+  if (state.activeTimer) stopTimer();
+  addAutoBackup(localStorage.getItem(STORAGE_KEY), 'Antes de restaurar una copia');
+  state = migrate({ ...data, activeTimer: null });
+  save();
+  toast('Copia restaurada ✅');
+  renderSettings();
+});
+
+$('#btn-export').addEventListener('click', async () => {
+  if (state.activeTimer) stopTimer();
+  const json = JSON.stringify({ ...state, exportedAt: Date.now() }, null, 2);
+  const name = `biblioteca-${toDateInput(Date.now())}.json`;
+  const file = new File([json], name, { type: 'application/json' });
+
+  try {
+    // En iPhone abre el menú Compartir para guardarlo en Archivos, iCloud, Drive…
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({ files: [file], title: 'Copia de Mi Biblioteca' });
+    } else {
+      const url = URL.createObjectURL(file);
+      const a = Object.assign(document.createElement('a'), { href: url, download: name });
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+    localStorage.setItem('biblioteca.lastExport', String(Date.now()));
+    renderSettings();
+  } catch (e) {
+    if (e.name !== 'AbortError') toast('No se pudo exportar');
+  }
+});
+
+$('#import-file').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    if (!Array.isArray(data.books)) throw new Error('formato');
+    const ok = await askConfirm(`La copia tiene ${data.books.length} libros y series.\n` +
+      `Esto REEMPLAZARÁ todo lo que tienes ahora (${state.books.length}). ¿Continuar?`, 'Importar', true);
+    if (!ok) return;
+    addAutoBackup(localStorage.getItem(STORAGE_KEY), 'Antes de importar un archivo');
+    state = migrate({ ...data, activeTimer: null });
+    save();
+    toast('Biblioteca importada ✅');
+    renderSettings();
+  } catch (err) {
+    toast('Ese archivo no es una copia válida');
+  }
+});
+
+/* ---------------- Arranque ---------------- */
+
+setSection(ui.section);
+
+/* ---------------- Actualizaciones ---------------- */
+
+// Las versiones nuevas se descargan solas, pero solo se aplican cuando pulsas "Actualizar".
+// Tus datos no se tocan: solo cambian los archivos de la app.
+if ('serviceWorker' in navigator) {
+  let reloading = false;
+
+  const showUpdate = (worker) => {
+    $('#update-banner').classList.remove('hidden');
+    $('#btn-update').onclick = () => {
+      $('#btn-update').disabled = true;
+      $('#btn-update').textContent = 'Actualizando…';
+      if (state.activeTimer) save(); // el cronómetro sigue contando tras recargar
+      worker.postMessage('SKIP_WAITING');
+    };
+  };
+
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (reloading) return;
+    reloading = true;
+    location.reload();
+  });
+
+  window.addEventListener('load', async () => {
+    try {
+      const reg = await navigator.serviceWorker.register('sw.js');
+      if (reg.waiting && navigator.serviceWorker.controller) showUpdate(reg.waiting);
+      reg.addEventListener('updatefound', () => {
+        const worker = reg.installing;
+        worker.addEventListener('statechange', () => {
+          // "installed" con una versión ya activa = hay actualización esperando
+          if (worker.state === 'installed' && navigator.serviceWorker.controller) showUpdate(worker);
+        });
+      });
+      // Busca versiones nuevas al volver a la app
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); });
+    } catch (e) {
+      console.warn('Sin service worker', e);
+    }
+  });
+}

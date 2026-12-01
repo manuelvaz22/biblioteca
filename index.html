@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Mi Biblioteca</title>
+  <meta name="theme-color" content="#1f3a2e">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Biblioteca">
+  <link rel="manifest" href="manifest.json">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <link rel="icon" type="image/png" href="icons/icon-192.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body data-section="books">
+  <header class="topbar">
+    <div class="topbar-row">
+      <h1><span class="title-deco" aria-hidden="true"></span><span id="view-title">Mi Biblioteca</span></h1>
+      <div class="section-switch" role="tablist" aria-label="Sección">
+        <button data-section="books" class="active" role="tab">📜 Libros</button>
+        <button data-section="manga" role="tab">⛩️ Manga</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- ===== Biblioteca ===== -->
+    <section id="view-library" class="view active">
+      <div class="toolbar">
+        <input id="search" type="search" placeholder="Buscar por título o autor" autocomplete="off">
+        <div class="chips" id="status-filter"></div>
+      </div>
+      <div id="daily" class="daily"></div>
+      <div id="active-timer-banner" class="timer-banner hidden"></div>
+      <div id="shelf" class="shelf"></div>
+      <p id="empty-shelf" class="empty hidden"></p>
+    </section>
+
+    <!-- ===== Añadir ===== -->
+    <section id="view-add" class="view">
+      <div class="card">
+        <h2>Escanear código de barras</h2>
+        <p class="muted" id="scan-hint">Apunta la cámara al código ISBN de la contraportada.</p>
+        <div id="scanner" class="scanner"></div>
+        <button id="btn-scan" class="btn primary block">📷 Abrir cámara</button>
+        <button id="btn-scan-stop" class="btn block hidden">Cerrar cámara</button>
+      </div>
+      <div class="card">
+        <h2>O escribe el ISBN</h2>
+        <form id="isbn-form" class="row">
+          <input id="isbn-input" inputmode="numeric" placeholder="978…" autocomplete="off">
+          <button class="btn primary" type="submit">Buscar</button>
+        </form>
+        <button id="btn-manual" class="btn link block">Añadir sin ISBN</button>
+      </div>
+      <div id="lookup-result"></div>
+    </section>
+
+    <!-- ===== Estadísticas ===== -->
+    <section id="view-stats" class="view">
+      <div class="card">
+        <div class="row space">
+          <button class="btn icon" id="year-prev" aria-label="Año anterior">‹</button>
+          <h2 id="stats-year"></h2>
+          <button class="btn icon" id="year-next" aria-label="Año siguiente">›</button>
+        </div>
+        <div id="goal-box"></div>
+      </div>
+      <div class="card">
+        <h2 id="chart-title">Libros terminados por mes</h2>
+        <div id="month-chart" class="month-chart"></div>
+      </div>
+      <div class="card">
+        <h2 id="summary-title">Resumen</h2>
+        <div id="stats-summary" class="summary"></div>
+      </div>
+      <div class="card">
+        <h2 id="total-title">Total</h2>
+        <p class="muted small">Libros y manga juntos.</p>
+        <div id="stats-total" class="summary"></div>
+      </div>
+    </section>
+
+    <!-- ===== Ajustes ===== -->
+    <section id="view-settings" class="view">
+      <div class="card">
+        <h2>Recordatorio diario</h2>
+        <div class="setting-row">
+          <span>Avisarme si no he leído</span>
+          <label class="switch" aria-label="Activar recordatorio">
+            <input type="checkbox" id="reminder-on"><span></span>
+          </label>
+        </div>
+        <div class="setting-row">
+          <label for="reminder-time">A partir de las</label>
+          <input type="time" id="reminder-time" value="21:00">
+        </div>
+        <p class="muted small">El aviso aparece dentro de la app cuando la abres después de esa hora y aún no has leído ese día.</p>
+      </div>
+      <div class="card">
+        <h2>Copia de seguridad</h2>
+        <p class="muted">Tus libros y mangas se guardan solo en este iPhone. Exporta una copia de vez en cuando y guárdala en Archivos, iCloud o Drive.</p>
+        <button id="btn-export" class="btn primary block">⬇️ Exportar biblioteca</button>
+        <label class="btn block file-btn">⬆️ Importar copia
+          <input id="import-file" type="file" accept="application/json,.json">
+        </label>
+        <p id="backup-info" class="muted small"></p>
+      </div>
+      <div class="card">
+        <h2>Copias automáticas</h2>
+        <p class="muted small">Antes de cada actualización, la app guarda sola una copia de tus datos aquí. Si algo saliera mal, puedes volver a ella.</p>
+        <ul id="auto-backups" class="backup-list"></ul>
+      </div>
+      <p class="muted small center" id="app-version"></p>
+      <div class="card">
+        <h2>Instalar en el iPhone</h2>
+        <ol class="muted small">
+          <li>Abre esta página en <b>Safari</b>.</li>
+          <li>Pulsa el botón <b>Compartir</b> (cuadrado con flecha).</li>
+          <li>Elige <b>Añadir a pantalla de inicio</b>.</li>
+        </ol>
+      </div>
+    </section>
+  </main>
+
+  <nav class="tabbar">
+    <button class="tab active" data-view="library"><span>📚</span>Estantería</button>
+    <button class="tab" data-view="add"><span>➕</span>Añadir</button>
+    <button class="tab" data-view="stats"><span>📊</span>Estadísticas</button>
+    <button class="tab" data-view="settings"><span>⚙️</span>Ajustes</button>
+  </nav>
+
+  <!-- Ficha de libro / serie -->
+  <div id="sheet" class="sheet hidden" role="dialog" aria-modal="true">
+    <div class="sheet-backdrop" data-close></div>
+    <div class="sheet-panel" id="sheet-panel"></div>
+  </div>
+
+  <!-- Diálogo de confirmación propio (los navegadores pueden bloquear confirm()) -->
+  <div id="dialog" class="dialog hidden" role="alertdialog" aria-modal="true" aria-labelledby="dialog-msg">
+    <div class="dialog-box">
+      <p id="dialog-msg"></p>
+      <input id="dialog-input" class="hidden" inputmode="numeric" autocomplete="off">
+      <div class="dialog-actions">
+        <button class="btn" id="dialog-cancel">Cancelar</button>
+        <button class="btn primary" id="dialog-ok">Aceptar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Aviso de versión nueva -->
+  <div id="update-banner" class="update-banner hidden" role="status">
+    <span>✨ Hay una versión nueva de la app</span>
+    <button class="btn" id="btn-update">Actualizar</button>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js" defer></script>
+  <script src="app.js" defer></script>
+</body>
+</html>
