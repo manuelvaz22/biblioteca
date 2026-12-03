@@ -7,7 +7,7 @@
    ========================================================= */
 
 // ⚠️ Sube este número (y VERSION en sw.js) cada vez que publiques cambios
-const APP_VERSION = 'v9';
+const APP_VERSION = 'v10';
 
 const STORAGE_KEY = 'biblioteca.v1';          // ¡No cambiar nunca! Aquí están tus datos
 const SECTION_KEY = 'biblioteca.section';
@@ -248,14 +248,142 @@ function sortedVolumes(series) {
 const ownedVolumes = (series) => (series.volumes || []).filter((v) => v.owned !== false);
 const wantedVolumes = (series) => (series.volumes || []).filter((v) => v.owned === false);
 
+// Tomos de la serie completa: los publicados (de internet o a mano) o, si no se sabe, los que conoces
+function seriesTotal(series) {
+  const known = (series.volumes || []).reduce((m, v) => Math.max(m, v.number), 0);
+  return Math.max(series.totalVolumes || 0, known);
+}
+
+// Tomo que estás leyendo: el elegido o, si no, el primero que tienes sin leer
+function currentVolume(series) {
+  const owned = sortedVolumes(series).filter((v) => v.owned !== false);
+  return owned.find((v) => v.number === series.currentVolume && !v.read)
+    || owned.find((v) => !v.read) || null;
+}
+
+// Tomos que te faltan para completar la serie, en rangos: "4, 9–12"
+function missingRanges(series) {
+  const total = series.totalVolumes || 0;
+  const have = new Set((series.volumes || []).map((v) => v.number));
+  const out = [];
+  for (let n = 1; n <= total; n++) {
+    if (have.has(n)) continue;
+    let end = n;
+    while (end + 1 <= total && !have.has(end + 1)) end++;
+    out.push(end > n ? `${n}–${end}` : `${n}`);
+    n = end;
+  }
+  return out;
+}
+
+function markVolumeRead(series, v, read = true) {
+  v.read = read;
+  v.readAt = read ? Date.now() : null;
+  if (read && v.pages) v.page = v.pages;
+  if (read && series.currentVolume === v.number) series.currentVolume = null; // pasa al siguiente
+  if (read && series.status === 'pending') { series.status = 'reading'; series.startedAt = series.startedAt || Date.now(); }
+}
+
+// Si ya has leído todos los tomos de una serie terminada, ofrece marcarla como completada
+async function checkSeriesComplete(series) {
+  const total = series.totalVolumes;
+  if (!total || series.ongoing || series.status === 'read') return;
+  const read = ownedVolumes(series).filter((v) => v.read).length;
+  if (read >= total && await askConfirm(`¡Has leído los ${total} tomos! 🎉\n¿Marcar «${series.title}» como completada?`, 'Sí, completada')) {
+    setStatus(series, 'read');
+  }
+}
+
+/* ---- Datos de la serie desde internet (AniList; si falla, MyAnimeList vía Jikan) ---- */
+
+function fetchWithTimeout(url, opts = {}, ms = 10000) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(t));
+}
+
+// De una lista de { names, ... } elige la que se llama igual que la serie (o la primera)
+function pickSeries(list, name) {
+  const n = norm(name);
+  return list.find((m) => m.names.map(norm).includes(n)) || list[0] || null;
+}
+
+async function fetchAniList(name) {
+  const query = `query($s:String){Page(perPage:10){media(search:$s,type:MANGA,format:MANGA){
+    title{romaji english native} synonyms volumes status siteUrl}}}`;
+  const res = await fetchWithTimeout('https://graphql.anilist.co', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ query, variables: { s: name } }),
+  });
+  if (!res.ok) throw new Error(`AniList ${res.status}`);
+  const list = ((await res.json()).data?.Page?.media || []).map((m) => ({
+    names: [m.title.romaji, m.title.english, m.title.native, ...(m.synonyms || [])].filter(Boolean),
+    title: m.title.english || m.title.romaji,
+    volumes: m.volumes || null,
+    ongoing: m.status === 'RELEASING' || m.status === 'HIATUS',
+    source: 'AniList',
+  }));
+  return pickSeries(list, name);
+}
+
+async function fetchJikan(name) {
+  const res = await fetchWithTimeout(`https://api.jikan.moe/v4/manga?q=${encodeURIComponent(name)}&limit=10&type=manga`);
+  if (!res.ok) throw new Error(`Jikan ${res.status}`);
+  const list = ((await res.json()).data || []).map((m) => ({
+    names: [m.title, m.title_english, m.title_japanese, ...(m.titles || []).map((t) => t.title), ...(m.title_synonyms || [])].filter(Boolean),
+    title: m.title_english || m.title,
+    volumes: m.volumes || null,
+    ongoing: m.status === 'Publishing' || m.status === 'On Hiatus',
+    source: 'MyAnimeList',
+  }));
+  return pickSeries(list, name);
+}
+
+async function fetchSeriesInfo(name) {
+  try {
+    const a = await fetchAniList(name);
+    if (a) return a;
+  } catch (e) { console.warn(e); }
+  return fetchJikan(name);
+}
+
+// force = lo has pedido tú (sobrescribe lo escrito a mano)
+async function updateSeriesInfo(series, force = false) {
+  series.infoChecked = Date.now();
+  save();
+  let info = null;
+  try { info = await fetchSeriesInfo(series.title); } catch (e) {
+    console.warn(e);
+    series.infoChecked = null; // sin conexión: se vuelve a intentar la próxima vez
+    save();
+    if (force) toast('No se pudo buscar ahora. Inténtalo más tarde.');
+    return;
+  }
+  if (!info) { if (force) toast('No he encontrado esta serie en internet'); return; }
+  series.infoTitle = info.title;
+  series.infoSourceName = info.source;
+  if (force || series.infoSource !== 'manual') {
+    series.ongoing = info.ongoing;
+    if (info.volumes) series.totalVolumes = info.volumes;
+    series.infoSource = 'internet';
+  }
+  save();
+  if (ui.openBookId === series.id) renderSheet();
+  if (ui.view === 'library') renderLibrary();
+  const total = series.totalVolumes;
+  toast(total ? `📚 «${series.title}»: ${total} tomos${series.ongoing ? ' (en curso)' : ''}`
+    : `📚 «${series.title}» sigue publicándose: pon cuántos tomos hay en «Editar datos»`);
+}
+
 // Progreso para la barra de la estantería: { pct, label } o null (lista de deseos)
 function itemProgress(b) {
   if (b.status === 'wish') return null;
   if (b.section === 'manga') {
-    const owned = ownedVolumes(b);
-    if (!owned.length) return { pct: 0, label: '0 tomos' };
-    const read = owned.filter((v) => v.read).length;
-    return { pct: Math.round((read / owned.length) * 100), label: `${read}/${owned.length} tomos` };
+    const read = ownedVolumes(b).filter((v) => v.read).length;
+    const total = seriesTotal(b);
+    if (!total) return { pct: 0, label: '0 tomos' };
+    return { pct: Math.min(100, Math.round((read / total) * 100)), label: `${read}/${total} leídos` };
   }
   if (b.status === 'read') return { pct: 100, label: 'Leído' };
   if (b.pages) {
@@ -270,8 +398,10 @@ function readingSpeed(book) {
   let pages = 0;
   let ms = 0;
   let prev = 0; // la primera sesión empieza en la página 0
+  let prevVol; // en manga, cada tomo empieza otra vez en la página 0
   (book.sessions || []).forEach((s) => {
     if (s.page == null) { prev = null; return; } // sin dato: no se puede calcular el tramo siguiente
+    if (s.volume !== prevVol) { prev = 0; prevVol = s.volume; }
     if (prev != null && s.page > prev) { pages += s.page - prev; ms += s.end - s.start; }
     prev = s.page;
   });
@@ -356,14 +486,18 @@ function renderLibrary(animate = false) {
         <div style="width:${p.pct}%"></div>
       </div>
       <div class="book-progress-label"><span>${p.label}</span><span>${p.pct}%</span></div>` : '';
-    const wanted = b.section === 'manga' ? wantedVolumes(b).length : 0;
+    const isManga = b.section === 'manga';
+    const wanted = isManga ? wantedVolumes(b).length : 0;
+    const owned = isManga ? ownedVolumes(b).length : 0;
+    const meta = isManga && (owned || wanted)
+      ? [owned ? `Tengo ${owned}` : '', wanted ? `🎁 ${wanted}` : ''].filter(Boolean).join(' · ') : '';
     return `
       <button class="book ${b.status === 'wish' ? 'wish' : ''}" data-id="${b.id}" style="--i:${Math.min(i, 14)}">
         ${coverHTML(b)}
         <span class="badge ${b.status}">${cfg.status[b.status]}</span>
         ${bar}
         <div class="book-title">${esc(b.title)}</div>
-        ${wanted ? `<div class="book-meta">🎁 ${wanted} ${wanted === 1 ? 'tomo deseado' : 'tomos deseados'}</div>` : ''}
+        ${meta ? `<div class="book-meta">${meta}</div>` : ''}
         <div class="book-stars">${stars(b.rating)}</div>
       </button>`;
   }).join('');
@@ -424,6 +558,8 @@ function openBook(id) {
   ui.quoteOpen = false;
   ui.quoteDraft = '';
   renderSheet();
+  // Series añadidas antes de la v10: busca una vez cuántos tomos tienen
+  if (book.section === 'manga' && !book.infoChecked && navigator.onLine !== false) updateSeriesInfo(book);
   clearTimeout(ui.closeTimer);
   $('#sheet').classList.remove('hidden', 'closing');
   document.body.style.overflow = 'hidden';
@@ -449,9 +585,18 @@ function volumesHTML(series) {
   const read = owned.filter((v) => v.read).length;
   const wanted = vols.length - owned.length;
   const next = vols.length ? vols[vols.length - 1].number + 1 : 1;
+  const total = series.totalVolumes;
+  const missing = missingRanges(series);
   return `
-    <label class="field">Tomos · ${read} de ${owned.length} leídos${wanted ? ` · ${wanted} deseados` : ''}</label>
+    <label class="field">Tomos${total ? ` · ${total} publicados${series.ongoing ? ' (en curso)' : ''}` : series.ongoing ? ' · serie en curso' : ''}</label>
     <div class="card" style="margin:0">
+      <div class="vol-summary">
+        <span><b>${read}</b> leídos</span>
+        <span><b>${owned.length}</b> tengo</span>
+        ${wanted ? `<span><b>${wanted}</b> deseados</span>` : ''}
+        ${total ? `<span><b>${Math.max(0, total - vols.length)}</b> me faltan</span>` : ''}
+      </div>
+      ${missing.length ? `<p class="muted small" style="margin:0 0 10px">Te faltan: ${missing.join(', ')}</p>` : ''}
       ${vols.length ? `
         <div class="volumes">
           ${vols.map((v) => {
@@ -508,15 +653,56 @@ function progressHTML(book) {
     </div>`;
 }
 
+// Progreso dentro del tomo que estás leyendo (solo manga)
+function mangaProgressHTML(series) {
+  const cur = currentVolume(series);
+  const unread = sortedVolumes(series).filter((v) => v.owned !== false && !v.read);
+  if (!cur) {
+    return ownedVolumes(series).length ? `
+      <label class="field">Leyendo ahora</label>
+      <div class="card muted small" style="margin:0">Has leído todos los tomos que tienes. ¡A por el siguiente! 📚</div>` : '';
+  }
+  const page = cur.page || 0;
+  const pct = cur.pages ? Math.min(100, Math.round((page / cur.pages) * 100)) : null;
+  const speed = readingSpeed(series);
+  const left = speed && cur.pages && page < cur.pages ? ((cur.pages - page) / speed) * 3600000 : null;
+  return `
+    <label class="field">Leyendo ahora</label>
+    <div class="card" style="margin:0">
+      <div class="page-row">
+        <span>Tomo</span>
+        <select id="cur-vol" aria-label="Tomo que estás leyendo">
+          ${unread.map((v) => `<option value="${v.number}" ${v.number === cur.number ? 'selected' : ''}>${v.number}</option>`).join('')}
+        </select>
+      </div>
+      <div class="page-row" style="margin-top:8px">
+        <span>Página</span>
+        <input id="vol-page" type="number" min="0" inputmode="numeric" value="${page || ''}" placeholder="0">
+        <span class="muted">de</span>
+        <input id="vol-pages" type="number" min="1" inputmode="numeric" value="${cur.pages || ''}" placeholder="?" aria-label="Páginas del tomo">
+        ${pct != null ? `<span class="page-pct">${pct}%</span>` : ''}
+      </div>
+      ${pct != null ? `<div class="progress"><div style="width:${pct}%"></div></div>` : ''}
+      <div class="speed">
+        ${speed ? `<span>⚡ <b>${Math.round(speed)}</b> págs/hora</span>` : ''}
+        ${left ? `<span>⏳ Te quedan <b>~${fmtDuration(left)}</b> de este tomo</span>` : ''}
+        ${!speed ? '<span>Al parar el cronómetro te preguntaré la página del tomo.</span>' : ''}
+      </div>
+      ${cur.pages ? '' : '<p class="muted small" style="margin:6px 0 0">Escribe cuántas páginas tiene el tomo para ver el porcentaje.</p>'}
+    </div>`;
+}
+
 // Citas favoritas
 function quotesHTML(book) {
   const quotes = book.quotes || [];
+  const isMangaQ = book.section === 'manga';
+  const curQ = isMangaQ ? currentVolume(book) : null;
   return `
     <label class="field">Citas favoritas${quotes.length ? ` · ${quotes.length}` : ''}</label>
     <div class="quotes">
       ${quotes.slice().reverse().map((q) => `
         <blockquote class="quote">${esc(q.text)}
-          <footer><span>${q.page ? `Pág. ${q.page} · ` : ''}${fmtDate(q.at)}</span>
+          <footer><span>${q.volume ? `Tomo ${q.volume} · ` : ''}${q.page ? `Pág. ${q.page} · ` : ''}${fmtDate(q.at)}</span>
           <button data-del-quote="${q.id}" aria-label="Borrar cita">✕</button></footer>
         </blockquote>`).join('')}
     </div>
@@ -524,7 +710,8 @@ function quotesHTML(book) {
       <div class="quote-form">
         <textarea id="quote-text" placeholder="Escribe la frase que te ha gustado…">${esc(ui.quoteDraft)}</textarea>
         <div class="row">
-          <input id="quote-page" type="number" min="1" inputmode="numeric" placeholder="Página" value="${book.currentPage || ''}">
+          ${isMangaQ ? `<input id="quote-volume" type="number" min="1" inputmode="numeric" placeholder="Tomo" aria-label="Tomo" value="${curQ ? curQ.number : ''}">` : ''}
+          <input id="quote-page" type="number" min="1" inputmode="numeric" placeholder="Página" aria-label="Página" value="${(isMangaQ ? curQ && curQ.page : book.currentPage) || ''}">
           <button class="btn" id="btn-quote-cancel">Cancelar</button>
           <button class="btn primary" id="btn-quote-save" style="flex:1">Guardar cita</button>
         </div>
@@ -542,7 +729,7 @@ function renderSheet() {
   const vols = book.volumes || [];
 
   const info = isManga
-    ? `${ownedVolumes(book).length} tomos${book.publisher ? `<br>${esc(book.publisher)}` : ''}`
+    ? `Tengo ${ownedVolumes(book).length}${book.totalVolumes ? ` de ${book.totalVolumes}` : ''} tomos${book.ongoing ? ' · en curso' : ''}${book.publisher ? `<br>${esc(book.publisher)}` : ''}`
     : `${book.pages ? `${book.pages} páginas<br>` : ''}
        ${book.publisher ? `${esc(book.publisher)}${book.year ? ', ' + esc(book.year) : ''}<br>` : ''}
        ${book.isbn ? `ISBN ${esc(book.isbn)}` : ''}`;
@@ -581,6 +768,7 @@ function renderSheet() {
     ${isManga ? volumesHTML(book) : ''}
 
     ${!isManga && book.status !== 'wish' ? progressHTML(book) : ''}
+    ${isManga && book.status !== 'wish' ? mangaProgressHTML(book) : ''}
 
     ${book.status === 'wish' && !isManga ? '' : `
     <label class="field">Tiempo de lectura</label>
@@ -596,7 +784,7 @@ function renderSheet() {
           <summary class="muted small">Ver sesiones</summary>
           <ul class="sessions">
             ${sessions.map((s) => `
-              <li><span>${fmtDate(s.start)} · ${fmtDuration(s.end - s.start)}${s.page ? ` <span class="pg">→ pág. ${s.page}</span>` : ''}</span>
+              <li><span>${fmtDate(s.start)} · ${fmtDuration(s.end - s.start)}${s.page ? ` <span class="pg">→ ${s.volume ? `T${s.volume} ` : ''}pág. ${s.page}</span>` : ''}</span>
               <button data-del-session="${s.start}" aria-label="Borrar sesión">✕</button></li>`).join('')}
           </ul>
         </details>` : ''}
@@ -624,7 +812,14 @@ function renderSheet() {
       <input id="edit-title" value="${esc(book.title)}">
       <label class="field" for="edit-authors">Autor</label>
       <input id="edit-authors" value="${esc(book.authors || '')}">
-      ${isManga ? '' : `
+      ${isManga ? `
+        <label class="field" for="edit-total">Tomos publicados</label>
+        <div class="row">
+          <input id="edit-total" type="number" min="1" inputmode="numeric" value="${book.totalVolumes || ''}" placeholder="?" style="flex:1">
+          <label class="check"><input type="checkbox" id="edit-ongoing" ${book.ongoing ? 'checked' : ''}> En curso</label>
+        </div>
+        <button class="btn small" id="btn-series-info" style="margin-top:8px">🔎 Buscar en internet</button>
+        ${book.infoTitle ? `<p class="muted small" style="margin:6px 0 0">Según ${esc(book.infoSourceName || 'internet')}: «${esc(book.infoTitle)}». Si no es esta serie, corrige el número a mano.</p>` : ''}` : `
         <label class="field" for="edit-pages">Páginas</label>
         <input id="edit-pages" type="number" inputmode="numeric" value="${book.pages || ''}">`}
     </details>
@@ -665,14 +860,15 @@ $('#sheet-panel').addEventListener('click', async (e) => {
         if (book.status === 'wish') book.status = 'pending';
         toast(`🎉 Tomo ${n} conseguido`);
       } else {
-        v.read = !v.read;
-        v.readAt = v.read ? Date.now() : null;
+        markVolumeRead(book, v, !v.read);
         if (!v.read) ui.popVol = null;
-        if (v.read && book.status === 'pending') { book.status = 'reading'; book.startedAt = book.startedAt || Date.now(); }
       }
     }
-    save(); renderSheet(); return;
+    save(); renderSheet();
+    if (!ui.volEdit) await checkSeriesComplete(book);
+    return;
   }
+  if (e.target.id === 'btn-series-info') { toast('Buscando…'); updateSeriesInfo(book, true); return; }
   if (e.target.id === 'btn-vol-edit') { ui.volEdit = !ui.volEdit; ui.volAddOpen = false; renderSheet(); return; }
   if (e.target.id === 'btn-vol-add') { ui.volAddOpen = !ui.volAddOpen; ui.volEdit = false; renderSheet(); return; }
   if (e.target.id === 'btn-vol-save') {
@@ -714,8 +910,11 @@ $('#sheet-panel').addEventListener('click', async (e) => {
   if (e.target.id === 'btn-quote-save') {
     const text = $('#quote-text').value.trim();
     if (!text) { toast('Escribe la cita'); return; }
+    const volInput = $('#quote-volume');
+    const volume = volInput ? parseInt(volInput.value, 10) || null : null;
+    if (volInput && !volume) { toast('Indica de qué tomo es'); return; }
     book.quotes = book.quotes || [];
-    book.quotes.push({ id: uid(), text, page: parseInt($('#quote-page').value, 10) || null, at: Date.now() });
+    book.quotes.push({ id: uid(), text, ...(volume ? { volume } : {}), page: parseInt($('#quote-page').value, 10) || null, at: Date.now() });
     ui.quoteOpen = false;
     ui.quoteDraft = '';
     save(); renderSheet();
@@ -762,11 +961,41 @@ $('#sheet-panel').addEventListener('change', (e) => {
       book.currentPage = book.pages ? Math.min(n, book.pages) : n;
       break;
     }
+    // ---- Manga ----
+    case 'edit-total': book.totalVolumes = parseInt(v, 10) || null; book.infoSource = 'manual'; break;
+    case 'edit-ongoing': book.ongoing = e.target.checked; book.infoSource = 'manual'; break;
+    case 'cur-vol': book.currentVolume = Number(v); break;
+    case 'vol-pages': {
+      const cur = currentVolume(book);
+      if (cur) cur.pages = parseInt(v, 10) || null;
+      break;
+    }
+    case 'vol-page': {
+      const cur = currentVolume(book);
+      if (!cur) return;
+      const n = Math.max(0, parseInt(v, 10) || 0);
+      cur.page = cur.pages ? Math.min(n, cur.pages) : n;
+      book.currentVolume = cur.number;
+      save(); renderSheet();
+      maybeFinishVolume(book, cur);
+      return;
+    }
     default: return;
   }
   save();
   if (e.target.id !== 'review') renderSheet();
 });
+
+// Al llegar a la última página de un tomo: ¿marcarlo como leído?
+async function maybeFinishVolume(series, v) {
+  if (!v.pages || (v.page || 0) < v.pages || v.read) return;
+  if (!(await askConfirm(`¡Has terminado el tomo ${v.number}! 🎉\n¿Marcarlo como leído?`, 'Sí, leído'))) return;
+  markVolumeRead(series, v);
+  ui.popVol = v.number;
+  save();
+  if (ui.openBookId === series.id) renderSheet();
+  await checkSeriesComplete(series);
+}
 
 // Guarda el borrador de la cita mientras escribes (por si se redibuja la ficha)
 $('#sheet-panel').addEventListener('input', (e) => {
@@ -794,6 +1023,7 @@ async function toggleTimer(book) {
     const session = stopTimer();
     renderSheet();
     if (session && book.section === 'books') await askPage(book, session);
+    if (session && book.section === 'manga') await askVolumePage(book, session);
     return;
   } else {
     if (state.activeTimer) stopTimer(); // solo un cronómetro a la vez
@@ -842,6 +1072,25 @@ async function askPage(book, session) {
   if (book.pages && session.page >= book.pages && book.status !== 'read') {
     if (await askConfirm(`¡Has llegado al final! 🎉\n¿Marcar «${book.title}» como leído?`, 'Sí, terminado')) setStatus(book, 'read');
   }
+}
+
+// Al acabar una sesión de manga: ¿en qué página del tomo te has quedado?
+async function askVolumePage(series, session) {
+  const cur = currentVolume(series);
+  if (!cur) return;
+  const value = await askInput(
+    `¿En qué página del tomo ${cur.number} te has quedado?${cur.pages ? ` (de ${cur.pages})` : ''}`,
+    { value: cur.page || '', placeholder: 'Nº de página' },
+  );
+  const n = parseInt(value, 10);
+  if (!n || n < 1) return;
+  session.volume = cur.number;
+  session.page = cur.pages ? Math.min(n, cur.pages) : n;
+  cur.page = session.page;
+  series.currentVolume = cur.number;
+  save();
+  if (ui.openBookId === series.id) renderSheet();
+  await maybeFinishVolume(series, cur);
 }
 
 // Actualiza los relojes en pantalla cada segundo
@@ -1174,7 +1423,7 @@ function showCandidate(data, found) {
           <div>
             <h3>${esc(data.title)}</h3>
             <div class="muted">${esc(data.authors)}</div>
-            <div class="muted small">${esc(data.publisher)} ${esc(data.year)}</div>
+            <div class="muted small">${data.pages ? data.pages + ' págs. · ' : ''}${esc(data.publisher)} ${esc(data.year)}</div>
           </div>
         </div>` : ''}
       ${series.length ? `
@@ -1336,7 +1585,7 @@ function addMangaVolume(data, seriesId, name, number, mode) {
   toast(wish ? `Tomo ${number} de «${series.title}» en tu lista de deseos 🎁` : `Tomo ${number} añadido a «${series.title}» ⛩️`);
   setFilter(series.status === 'wish' ? 'wish' : 'all');
   showView('library');
-  openBook(series.id);
+  openBook(series.id); // si la serie es nueva, openBook busca cuántos tomos tiene
 }
 
 /* ---------------- Estadísticas ---------------- */

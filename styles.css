@@ -494,6 +494,12 @@ label.field { text-transform: uppercase; letter-spacing: .04em; font-size: 0.75r
 /* ---------- Progreso por páginas ---------- */
 .page-row { display: flex; align-items: center; gap: 8px; font-size: 0.95rem; }
 .page-row input { width: 90px; text-align: center; font-weight: 600; }
+.page-row input#vol-page, .page-row input#vol-pages { width: 72px; }
+.page-row select#cur-vol { width: auto; min-width: 80px; font-weight: 600; }
+.vol-summary { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: .85rem; color: var(--muted); margin-bottom: 10px; }
+.vol-summary b { color: var(--text); font-size: 1.05rem; font-variant-numeric: tabular-nums; }
+label.check { display: flex; gap: 6px; align-items: center; font-size: .9rem; white-space: nowrap; }
+label.check input { width: auto; margin: 0; }
 .page-pct { margin-left: auto; font-family: var(--font-head); font-weight: 700; font-size: 1.15rem; }
 .speed { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 0.82rem; color: var(--muted); margin-top: 6px; }
 .speed b { color: var(--text); }

@@ -2,7 +2,7 @@
 //
 // ⚠️ Cada vez que publiques cambios, sube este número (y APP_VERSION en app.js).
 // Así el iPhone detecta la versión nueva y la app muestra el aviso "Actualizar".
-const VERSION = 'v9';
+const VERSION = 'v10';
 const SHELL_CACHE = `shell-${VERSION}`;
 const RUNTIME_CACHE = 'runtime';
 
@@ -44,7 +44,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
 
   // Búsquedas de libros: siempre por internet
-  if (url.hostname === 'openlibrary.org' || url.hostname === 'www.googleapis.com') return;
+  if (url.hostname === 'openlibrary.org' || url.hostname === 'www.googleapis.com' || url.hostname === 'api.jikan.moe' || url.hostname === 'graphql.anilist.co') return;
 
   // Archivos de la app: siempre los de ESTA versión (todos coherentes entre sí)
   if (url.origin === self.location.origin) {
