@@ -7,7 +7,7 @@
    ========================================================= */
 
 // ⚠️ Sube este número (y VERSION en sw.js) cada vez que publiques cambios
-const APP_VERSION = 'v8';
+const APP_VERSION = 'v9';
 
 const STORAGE_KEY = 'biblioteca.v1';          // ¡No cambiar nunca! Aquí están tus datos
 const SECTION_KEY = 'biblioteca.section';
@@ -248,6 +248,23 @@ function sortedVolumes(series) {
 const ownedVolumes = (series) => (series.volumes || []).filter((v) => v.owned !== false);
 const wantedVolumes = (series) => (series.volumes || []).filter((v) => v.owned === false);
 
+// Progreso para la barra de la estantería: { pct, label } o null (lista de deseos)
+function itemProgress(b) {
+  if (b.status === 'wish') return null;
+  if (b.section === 'manga') {
+    const owned = ownedVolumes(b);
+    if (!owned.length) return { pct: 0, label: '0 tomos' };
+    const read = owned.filter((v) => v.read).length;
+    return { pct: Math.round((read / owned.length) * 100), label: `${read}/${owned.length} tomos` };
+  }
+  if (b.status === 'read') return { pct: 100, label: 'Leído' };
+  if (b.pages) {
+    const page = Math.min(b.currentPage || 0, b.pages);
+    return { pct: Math.round((page / b.pages) * 100), label: `Pág. ${page}/${b.pages}` };
+  }
+  return { pct: 0, label: b.currentPage ? `Pág. ${b.currentPage}` : 'Sin empezar' };
+}
+
 // Páginas por hora, usando las sesiones en las que apuntaste la página
 function readingSpeed(book) {
   let pages = 0;
@@ -333,21 +350,21 @@ function renderLibrary(animate = false) {
     .sort((a, b) => b.addedAt - a.addedAt);
 
   $('#shelf').innerHTML = items.map((b, i) => {
-    let meta = `<div class="book-stars">${stars(b.rating)}</div>`;
-    if (b.section === 'manga') {
-      const owned = ownedVolumes(b);
-      const read = owned.filter((v) => v.read).length;
-      const wanted = wantedVolumes(b).length;
-      meta = `<div class="book-meta">${read}/${owned.length} tomos${wanted ? ` · 🎁${wanted}` : ''}</div>` + meta;
-    } else if (b.status === 'reading' && b.pages && b.currentPage) {
-      meta = `<div class="book-meta">Pág. ${b.currentPage} de ${b.pages}</div>` + meta;
-    }
+    const p = itemProgress(b);
+    const bar = p ? `
+      <div class="book-progress ${p.pct >= 100 ? 'done' : ''}" role="progressbar" aria-valuenow="${p.pct}" aria-valuemin="0" aria-valuemax="100" aria-label="Progreso">
+        <div style="width:${p.pct}%"></div>
+      </div>
+      <div class="book-progress-label"><span>${p.label}</span><span>${p.pct}%</span></div>` : '';
+    const wanted = b.section === 'manga' ? wantedVolumes(b).length : 0;
     return `
       <button class="book ${b.status === 'wish' ? 'wish' : ''}" data-id="${b.id}" style="--i:${Math.min(i, 14)}">
         ${coverHTML(b)}
         <span class="badge ${b.status}">${cfg.status[b.status]}</span>
+        ${bar}
         <div class="book-title">${esc(b.title)}</div>
-        ${meta}
+        ${wanted ? `<div class="book-meta">🎁 ${wanted} ${wanted === 1 ? 'tomo deseado' : 'tomos deseados'}</div>` : ''}
+        <div class="book-stars">${stars(b.rating)}</div>
       </button>`;
   }).join('');
 

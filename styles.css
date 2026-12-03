@@ -241,12 +241,26 @@ body[data-section="manga"] .chip { border-radius: 3px; }
   position: relative;
   border: 0; padding: 0; background: none; text-align: left; color: inherit; font: inherit;
   cursor: pointer;
+  /* Contenido pegado arriba: así todas las portadas de una fila quedan alineadas */
+  display: flex; flex-direction: column; justify-content: flex-start; align-self: start;
 }
-.book::after {
-  content: ""; position: absolute; left: -8px; right: -8px; bottom: -11px; height: 6px;
-  background: var(--shelf); border-radius: 2px; opacity: 0.7;
+/* Barra de progreso bajo la portada (mismo ancho que el libro) */
+.book-progress {
+  height: 5px; margin-top: 8px;
+  background: var(--accent-soft); /* respaldo para navegadores antiguos */
+  background: color-mix(in srgb, var(--text) 14%, transparent);
+  border-radius: 999px; overflow: hidden;
 }
-body[data-section="manga"] .book::after { height: 2px; opacity: 1; left: 0; right: 0; bottom: -9px; }
+.book-progress > div {
+  height: 100%; background: var(--accent); border-radius: inherit;
+  transform-origin: left; animation: growX .8s cubic-bezier(.2, .8, .2, 1) backwards;
+  animation-delay: calc(var(--i, 0) * 45ms + .2s);
+}
+.book-progress.done > div { background: var(--read); }
+body[data-section="manga"] .book-progress { border-radius: 1px; height: 4px; box-shadow: inset 0 0 0 1px var(--border); }
+body[data-section="manga"] .book-progress.done > div { background: var(--accent); }
+.book-progress-label { display: flex; justify-content: space-between; gap: 4px; font-size: 0.7rem; color: var(--muted); margin-top: 3px; font-variant-numeric: tabular-nums; }
+@keyframes growX { from { transform: scaleX(0); } }
 
 .cover {
   position: relative;
