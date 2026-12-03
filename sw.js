@@ -2,7 +2,7 @@
 //
 // ⚠️ Cada vez que publiques cambios, sube este número (y APP_VERSION en app.js).
 // Así el iPhone detecta la versión nueva y la app muestra el aviso "Actualizar".
-const VERSION = 'v10';
+const VERSION = 'v11';
 const SHELL_CACHE = `shell-${VERSION}`;
 const RUNTIME_CACHE = 'runtime';
 

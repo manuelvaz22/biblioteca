@@ -7,7 +7,7 @@
    ========================================================= */
 
 // ⚠️ Sube este número (y VERSION en sw.js) cada vez que publiques cambios
-const APP_VERSION = 'v10';
+const APP_VERSION = 'v11';
 
 const STORAGE_KEY = 'biblioteca.v1';          // ¡No cambiar nunca! Aquí están tus datos
 const SECTION_KEY = 'biblioteca.section';
@@ -1129,7 +1129,6 @@ async function startScanner() {
   $('#lookup-result').innerHTML = '';
   scanner = barcodeReader('scanner');
   $('#btn-scan').classList.add('hidden');
-  $('#btn-photo').classList.add('hidden');
   $('#btn-scan-stop').classList.remove('hidden');
   $('#scan-tip').classList.remove('hidden');
   try {
@@ -1160,7 +1159,7 @@ async function startScanner() {
   } catch (err) {
     console.error(err);
     stopScanner();
-    toast('No se pudo abrir la cámara. Revisa los permisos o usa «Hacer foto».');
+    toast('No se pudo abrir la cámara. Revisa los permisos o escribe el ISBN.');
   }
 }
 
@@ -1195,7 +1194,6 @@ $('#zoom-controls').addEventListener('click', (e) => {
 
 async function stopScanner() {
   $('#btn-scan').classList.remove('hidden');
-  $('#btn-photo').classList.remove('hidden');
   $('#btn-scan-stop').classList.add('hidden');
   $('#scan-tip').classList.add('hidden');
   $('#zoom-controls').classList.add('hidden');
@@ -1203,72 +1201,6 @@ async function stopScanner() {
   const s = scanner;
   scanner = null;
   try { if (s.isScanning) await s.stop(); s.clear(); } catch (e) { /* ya estaba parado */ }
-}
-
-/* ---- Leer el código desde una foto (la cámara del iPhone enfoca mejor de cerca) ---- */
-
-$('#photo-input').addEventListener('change', async (e) => {
-  const file = e.target.files[0];
-  e.target.value = '';
-  if (!file) return;
-  if (typeof Html5Qrcode === 'undefined') { toast('No se pudo cargar el lector. Comprueba tu conexión.'); return; }
-  const box = $('#lookup-result');
-  box.innerHTML = '<div class="card muted">Leyendo el código de la foto…</div>';
-  const code = await decodeBarcodePhoto(file);
-  if (!code) {
-    box.innerHTML = `<div class="card"><p>😕 No he podido leer el código en la foto.</p>
-      <p class="muted small" style="margin-bottom:0">Prueba otra vez con el código <b>recto</b>, que ocupe buena parte de la foto y sin reflejos. También puedes escribir el ISBN (los números bajo las barras).</p></div>`;
-    return;
-  }
-  if (navigator.vibrate) navigator.vibrate(80);
-  $('#isbn-input').value = code;
-  lookupAndShow(code);
-});
-
-// Carga la foto (respetando su orientación) en un lienzo de tamaño manejable
-async function loadImage(file) {
-  if (window.createImageBitmap) {
-    try { return await createImageBitmap(file, { imageOrientation: 'from-image' }); } catch (e) { /* probar de otra forma */ }
-  }
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => { URL.revokeObjectURL(img.src); resolve(img); };
-    img.onerror = reject;
-    img.src = URL.createObjectURL(file);
-  });
-}
-
-function imageToFile(img, maxSide, rotate) {
-  const w = img.width;
-  const h = img.height;
-  const scale = Math.min(1, maxSide / Math.max(w, h));
-  const sw = Math.round(w * scale);
-  const sh = Math.round(h * scale);
-  const canvas = document.createElement('canvas');
-  const turned = rotate % 180 !== 0;
-  canvas.width = turned ? sh : sw;
-  canvas.height = turned ? sw : sh;
-  const ctx = canvas.getContext('2d');
-  ctx.translate(canvas.width / 2, canvas.height / 2);
-  ctx.rotate((rotate * Math.PI) / 180);
-  ctx.drawImage(img, -sw / 2, -sh / 2, sw, sh);
-  return new Promise((resolve) => canvas.toBlob((b) => resolve(new File([b], 'codigo.jpg', { type: 'image/jpeg' })), 'image/jpeg', 0.92));
-}
-
-// Prueba varios tamaños y giros hasta encontrar un ISBN
-async function decodeBarcodePhoto(file) {
-  let img;
-  try { img = await loadImage(file); } catch (e) { return null; }
-  const reader = barcodeReader('file-scan');
-  const attempts = [[1600, 0], [1600, 90], [1000, 0], [2400, 0], [1000, 90]];
-  for (const [maxSide, rotate] of attempts) {
-    try {
-      const text = await reader.scanFile(await imageToFile(img, maxSide, rotate), false);
-      if (ISBN_RE.test(text)) return text;
-    } catch (e) { /* no encontrado con este intento */ }
-  }
-  try { reader.clear(); } catch (e) { /* nada que limpiar */ }
-  return null;
 }
 
 $('#isbn-form').addEventListener('submit', (e) => {

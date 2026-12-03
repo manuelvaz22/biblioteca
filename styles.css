@@ -327,7 +327,6 @@ body[data-section="manga"] .badge.read { background: var(--accent); }
 }
 .zoom-controls button.active { background: var(--accent); color: var(--accent-contrast); border-color: var(--accent); }
 #scan-tip { margin: 8px 0 0; text-align: center; }
-.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
 /* ---------- Resultado de búsqueda ---------- */
 .result { display: flex; gap: 12px; margin-bottom: 4px; }
