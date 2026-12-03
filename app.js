@@ -7,7 +7,7 @@
    ========================================================= */
 
 // ⚠️ Sube este número (y VERSION en sw.js) cada vez que publiques cambios
-const APP_VERSION = 'v7';
+const APP_VERSION = 'v8';
 
 const STORAGE_KEY = 'biblioteca.v1';          // ¡No cambiar nunca! Aquí están tus datos
 const SECTION_KEY = 'biblioteca.section';
@@ -844,24 +844,45 @@ let scanner = null;
 $('#btn-scan').addEventListener('click', startScanner);
 $('#btn-scan-stop').addEventListener('click', stopScanner);
 
+const ISBN_RE = /^97[89]\d{10}$/; // solo códigos de libros (EAN-13 que empiezan por 978/979)
+
+function barcodeReader(elementId) {
+  return new Html5Qrcode(elementId, {
+    formatsToSupport: [Html5QrcodeSupportedFormats.EAN_13],
+    verbose: false,
+    // Usa el lector nativo del sistema si existe (más rápido); si no, el de la librería
+    experimentalFeatures: { useBarCodeDetectorIfSupported: true },
+  });
+}
+
 async function startScanner() {
   if (typeof Html5Qrcode === 'undefined') {
     toast('No se pudo cargar el escáner. Comprueba tu conexión.');
     return;
   }
   $('#lookup-result').innerHTML = '';
-  scanner = new Html5Qrcode('scanner', {
-    formatsToSupport: [Html5QrcodeSupportedFormats.EAN_13],
-    verbose: false,
-  });
+  scanner = barcodeReader('scanner');
   $('#btn-scan').classList.add('hidden');
+  $('#btn-photo').classList.add('hidden');
   $('#btn-scan-stop').classList.remove('hidden');
+  $('#scan-tip').classList.remove('hidden');
   try {
     await scanner.start(
       { facingMode: 'environment' },
-      { fps: 10, qrbox: { width: 260, height: 130 }, aspectRatio: 1.333 },
+      {
+        fps: 15,
+        // Recuadro ancho y bajo, con la forma de un código de barras
+        qrbox: (w, h) => ({ width: Math.floor(w * 0.9), height: Math.floor(Math.min(h * 0.45, w * 0.4)) }),
+        // Más resolución para que las barras finas se distingan
+        videoConstraints: {
+          facingMode: 'environment',
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          advanced: [{ focusMode: 'continuous' }],
+        },
+      },
       (text) => {
-        if (!/^97[89]\d{10}$/.test(text)) return; // solo códigos de libros
+        if (!ISBN_RE.test(text)) return;
         if (navigator.vibrate) navigator.vibrate(80);
         stopScanner();
         $('#isbn-input').value = text;
@@ -869,20 +890,119 @@ async function startScanner() {
       },
       () => {},
     );
+    setupZoom();
   } catch (err) {
     console.error(err);
     stopScanner();
-    toast('No se pudo abrir la cámara. Revisa los permisos.');
+    toast('No se pudo abrir la cámara. Revisa los permisos o usa «Hacer foto».');
   }
 }
 
+// Zoom: permite alejar el móvil (para que enfoque) sin que el código se vea pequeño
+function setupZoom() {
+  const box = $('#zoom-controls');
+  let caps = null;
+  try { caps = scanner && scanner.getRunningTrackCapabilities(); } catch (e) { caps = null; }
+  const z = caps && caps.zoom;
+  if (!z || !z.max || z.max < 1.5) { box.classList.add('hidden'); return; }
+  const levels = [1, 2, 3].filter((n) => n >= (z.min || 1) && n <= z.max);
+  box.innerHTML = levels.map((n) => `<button data-zoom="${n}">${n}×</button>`).join('');
+  box.classList.remove('hidden');
+  setZoom(Math.min(2, z.max));
+}
+
+async function setZoom(level) {
+  if (!scanner) return;
+  try {
+    await scanner.applyVideoConstraints({ advanced: [{ zoom: level }] });
+    document.querySelectorAll('#zoom-controls button').forEach((b) =>
+      b.classList.toggle('active', Number(b.dataset.zoom) === level));
+  } catch (e) {
+    console.warn('Zoom no disponible', e);
+  }
+}
+
+$('#zoom-controls').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-zoom]');
+  if (b) setZoom(Number(b.dataset.zoom));
+});
+
 async function stopScanner() {
   $('#btn-scan').classList.remove('hidden');
+  $('#btn-photo').classList.remove('hidden');
   $('#btn-scan-stop').classList.add('hidden');
+  $('#scan-tip').classList.add('hidden');
+  $('#zoom-controls').classList.add('hidden');
   if (!scanner) return;
   const s = scanner;
   scanner = null;
   try { if (s.isScanning) await s.stop(); s.clear(); } catch (e) { /* ya estaba parado */ }
+}
+
+/* ---- Leer el código desde una foto (la cámara del iPhone enfoca mejor de cerca) ---- */
+
+$('#photo-input').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  if (typeof Html5Qrcode === 'undefined') { toast('No se pudo cargar el lector. Comprueba tu conexión.'); return; }
+  const box = $('#lookup-result');
+  box.innerHTML = '<div class="card muted">Leyendo el código de la foto…</div>';
+  const code = await decodeBarcodePhoto(file);
+  if (!code) {
+    box.innerHTML = `<div class="card"><p>😕 No he podido leer el código en la foto.</p>
+      <p class="muted small" style="margin-bottom:0">Prueba otra vez con el código <b>recto</b>, que ocupe buena parte de la foto y sin reflejos. También puedes escribir el ISBN (los números bajo las barras).</p></div>`;
+    return;
+  }
+  if (navigator.vibrate) navigator.vibrate(80);
+  $('#isbn-input').value = code;
+  lookupAndShow(code);
+});
+
+// Carga la foto (respetando su orientación) en un lienzo de tamaño manejable
+async function loadImage(file) {
+  if (window.createImageBitmap) {
+    try { return await createImageBitmap(file, { imageOrientation: 'from-image' }); } catch (e) { /* probar de otra forma */ }
+  }
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => { URL.revokeObjectURL(img.src); resolve(img); };
+    img.onerror = reject;
+    img.src = URL.createObjectURL(file);
+  });
+}
+
+function imageToFile(img, maxSide, rotate) {
+  const w = img.width;
+  const h = img.height;
+  const scale = Math.min(1, maxSide / Math.max(w, h));
+  const sw = Math.round(w * scale);
+  const sh = Math.round(h * scale);
+  const canvas = document.createElement('canvas');
+  const turned = rotate % 180 !== 0;
+  canvas.width = turned ? sh : sw;
+  canvas.height = turned ? sw : sh;
+  const ctx = canvas.getContext('2d');
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate((rotate * Math.PI) / 180);
+  ctx.drawImage(img, -sw / 2, -sh / 2, sw, sh);
+  return new Promise((resolve) => canvas.toBlob((b) => resolve(new File([b], 'codigo.jpg', { type: 'image/jpeg' })), 'image/jpeg', 0.92));
+}
+
+// Prueba varios tamaños y giros hasta encontrar un ISBN
+async function decodeBarcodePhoto(file) {
+  let img;
+  try { img = await loadImage(file); } catch (e) { return null; }
+  const reader = barcodeReader('file-scan');
+  const attempts = [[1600, 0], [1600, 90], [1000, 0], [2400, 0], [1000, 90]];
+  for (const [maxSide, rotate] of attempts) {
+    try {
+      const text = await reader.scanFile(await imageToFile(img, maxSide, rotate), false);
+      if (ISBN_RE.test(text)) return text;
+    } catch (e) { /* no encontrado con este intento */ }
+  }
+  try { reader.clear(); } catch (e) { /* nada que limpiar */ }
+  return null;
 }
 
 $('#isbn-form').addEventListener('submit', (e) => {

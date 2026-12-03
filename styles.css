@@ -304,6 +304,16 @@ body[data-section="manga"] .badge.read { background: var(--accent); }
 
 /* ---------- Escáner ---------- */
 .scanner { border-radius: var(--radius); overflow: hidden; }
+.scanner video { width: 100% !important; object-fit: cover; }
+.zoom-controls { display: flex; gap: 6px; justify-content: center; margin-top: 10px; }
+.zoom-controls button {
+  font: inherit; font-weight: 700; font-size: 0.85rem; min-width: 48px;
+  padding: 6px 10px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text);
+}
+.zoom-controls button.active { background: var(--accent); color: var(--accent-contrast); border-color: var(--accent); }
+#scan-tip { margin: 8px 0 0; text-align: center; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
 /* ---------- Resultado de búsqueda ---------- */
 .result { display: flex; gap: 12px; margin-bottom: 4px; }

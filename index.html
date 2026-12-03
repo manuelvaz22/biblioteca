@@ -47,8 +47,15 @@
         <h2>Escanear código de barras</h2>
         <p class="muted" id="scan-hint">Apunta la cámara al código ISBN de la contraportada.</p>
         <div id="scanner" class="scanner"></div>
-        <button id="btn-scan" class="btn primary block">📷 Abrir cámara</button>
+        <div id="zoom-controls" class="zoom-controls hidden" aria-label="Zoom de la cámara"></div>
+        <p id="scan-tip" class="muted small hidden">Aleja el móvil a unos 20 cm para que enfoque y mantén el código recto dentro del recuadro.</p>
+        <button id="btn-scan" class="btn primary block">📷 Escanear con la cámara</button>
         <button id="btn-scan-stop" class="btn block hidden">Cerrar cámara</button>
+        <label class="btn block file-btn" id="btn-photo">📸 Hacer foto del código
+          <input type="file" id="photo-input" accept="image/*" capture="environment">
+        </label>
+        <p class="muted small">¿No enfoca? Usa <b>Hacer foto</b>: la cámara del iPhone enfoca mejor de cerca.</p>
+        <div id="file-scan" class="visually-hidden" aria-hidden="true"></div>
       </div>
       <div class="card">
         <h2>O escribe el ISBN</h2>
